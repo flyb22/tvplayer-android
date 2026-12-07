@@ -27,8 +27,8 @@ android {
         applicationId "com.iptv.tvplayer"
         minSdk 21
         targetSdk 34
-        versionCode 322
-        versionName "28.31"
+        versionCode 323
+        versionName "28.32"
 
         ndk {
             // 只留电视盒子和手机都有的两种架构，省体积

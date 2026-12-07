@@ -4988,7 +4988,7 @@ public class MainActivity extends AppCompatActivity implements MenuOverlay.Host 
         // 设置项是「希望用哪档」，这里给的是这一路视频实际在跑的引擎。
         // 智能/自动会往下退（Exo → 系统 → IJK），网页档放不出来也会临时改走这条链，
         // 两者不一致时才把「在用」写出来，一致就不重复占地方。
-        String now = engineNowLabel();
+        String now = useOfficial ? "网页" : engineNowLabel();
         return now.equals(decoderSetLabel()) ? "" : now;
     }
 
@@ -6474,8 +6474,10 @@ public class MainActivity extends AppCompatActivity implements MenuOverlay.Host 
         } else {
             text = "当前：直播源";
         }
-        // 第二行带上当前实际在跑的解码引擎，源和后端解码能一眼对上
-        text = text + "\n解码：" + engineNowLabel();
+        // 第二行带上当前实际在跑的解码引擎，源和后端解码能一眼对上。
+        // 官网直播页是在 WebView 里自己解的码，跟「解码器」设置无关，这里得据实写“网页”，
+        // 否则设置项还停在“自动/智能”时会出现「官网网页 + Exo硬解」这种自相矛盾的组合。
+        text = text + "\n解码：" + (useOfficial ? "网页" : engineNowLabel());
         srcTag.setText(text);
         // 显示几秒就自动淡出，别一直压在画面上挡台标水印；换线路时会重新提示一次
         srcTag.animate().cancel();
