@@ -390,10 +390,12 @@ public class OfflineAsr {
                 .setFeatureConfig(fc)
                 .setOnlineModelConfig(mc)
                 .setKeywordsFile(kwFile.getAbsolutePath())
-                .setKeywordsScore(1.5f)
-                .setKeywordsThreshold(0.10f)
+                // 遥控器麦克风音量偏小（实测 rms 只有 0.02 上下），
+                // 阈值给严了地方台这种短词根本过不了，这里放宽一档
+                .setKeywordsScore(1.0f)
+                .setKeywordsThreshold(0.05f)
                 // 词表几百条，活跃路径必须给够，否则长尾词轮不上
-                .setMaxActivePaths(16)
+                .setMaxActivePaths(32)
                 .setNumTrailingBlanks(1)
                 .build();
         return new KeywordSpotter(cfg);
@@ -442,6 +444,18 @@ public class OfflineAsr {
         int shown = 0;
         for (String line : keywordsText.split("\n")) {
             if (line.contains("少儿") && shown < 6) {
+                dbg.append("\n  ").append(line);
+                shown++;
+            }
+        }
+        if (shown == 0) {
+            dbg.append("（无）");
+        }
+        // 地方台短词也打几条，确认「天津体育」这类词确实在表里、拼音没写歪
+        dbg.append("\n天津类关键词：");
+        shown = 0;
+        for (String line : keywordsText.split("\n")) {
+            if (line.contains("天津") && shown < 8) {
                 dbg.append("\n  ").append(line);
                 shown++;
             }

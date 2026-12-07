@@ -11,11 +11,19 @@ pluginManagement {
 dependencyResolutionManagement {
     repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
     repositories {
+        // 项目内本地仓库：sherpa-onnx 的 aar 原本放在 GitHub Pages，国内拉一次要半小时，
+        // 已把 aar 连同自写的 pom 收进 local-maven/（pom 里去掉 onnxruntime 依赖，.so 都在 aar 里）
+        maven { url = uri("$rootDir/local-maven") }
         google()
         mavenCentral()
+        // ijkplayer 0.8.8 只在这个镜像里还留着，jcenter 早就关了
+        maven { url 'https://maven.aliyun.com/repository/public' }
         maven { url 'https://xdcobra.github.io/maven' }
     }
 }
 
 rootProject.name = "IptvPlayer"
 include ':app'
+include ':bridge'
+include ':aimicbridge'
+

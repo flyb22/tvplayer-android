@@ -55,6 +55,15 @@ public final class HttpUtil {
         }
     };
 
+    /**
+     * 拉流用的 UA。
+     * <p>
+     * OkHttp 默认会带「okhttp/4.x」，不少直播 CDN（芒果 hlsal-*.qing.mgtv.com 就是）
+     * 直接按 UA 拉黑，回 403。实测同一个地址换 ffmpeg 的 UA 就是 200，
+     * 所以统一伪装成 ffmpeg（IPTV 源最常见的放行对象），别让 UA 决定能不能播。
+     */
+    private static final String MEDIA_UA = "Lavf/58.29.100";
+
     public static synchronized OkHttpClient mediaClient() {
         if (client != null) {
             return client;
@@ -84,8 +93,14 @@ public final class HttpUtil {
                     .sslSocketFactory(ctx.getSocketFactory(), (X509TrustManager) trustAll[0])
                     .hostnameVerifier((hostname, session) -> true)
                     .dns(IPV4_FIRST)
-                    .connectTimeout(12, java.util.concurrent.TimeUnit.SECONDS)
-                    .readTimeout(20, java.util.concurrent.TimeUnit.SECONDS)
+                    // 统一改写 UA：播放器自己不设时是 okhttp/x，会被一部分 CDN 拦
+                    .addInterceptor(chain -> chain.proceed(chain.request().newBuilder()
+                            .header("User-Agent", MEDIA_UA)
+                            .build()))
+                    // 直播分片卡住时，20 秒才断太长了：观众看到的是一直黑着不动。
+                    // 但也不能太短，部分 CDN 首包就要好几秒，掐早了反而全失败
+                    .connectTimeout(10, java.util.concurrent.TimeUnit.SECONDS)
+                    .readTimeout(12, java.util.concurrent.TimeUnit.SECONDS)
                     .retryOnConnectionFailure(true)
                     .build();
         } catch (Throwable t) {

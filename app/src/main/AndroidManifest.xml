@@ -11,7 +11,35 @@
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
     <uses-permission android:name="android.permission.BLUETOOTH" />
+    <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" />
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <!-- 开机自启要用：Android 10 以后后台拉 Activity 只有拿到「显示在其他应用上层」才放行 -->
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <!-- 读本机频道 txt（/sdcard/Download/xxx.txt 这种），Android 9 以下靠这个权限 -->
+    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE"
+        android:maxSdkVersion="32" />
+    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE"
+        android:maxSdkVersion="28" />
+    <!-- 夏杰用 startForegroundService 叫我们，缺这个权限就会被系统当成漏调 startForeground 杀掉 -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <!-- 夏杰开放接口要求此权限，声明了才不会被它拒之门外 -->
+    <uses-permission android:name="com.peasun.aispeech.aiopen.control" />
+    <!-- 设置里「检测升级」下完包要拉起系统安装器 -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+
+    <!-- Android 11 包可见性：不声明就看不到夏杰，startService 会直接 "not found" -->
+    <queries>
+        <package android:name="com.peasun.aispeech" />
+        <!-- 语音麦桥：不声明就查不到它，装没装都显示"未安装" -->
+        <package android:name="com.peasun.aispeechgl" />
+        <intent>
+            <action android:name="com.peasun.aispeech.action.app.register" />
+        </intent>
+        <intent>
+            <action android:name="com.peasun.aispeech.action.live" />
+        </intent>
+    </queries>
 
     <uses-feature
         android:name="android.software.leanback"
@@ -32,6 +60,7 @@
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
         android:largeHeap="true"
+        android:requestLegacyExternalStorage="true"
         android:supportsRtl="true"
         android:theme="@style/Theme.IptvPlayer"
         android:usesCleartextTraffic="true">
@@ -66,6 +95,35 @@
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
             </intent-filter>
         </receiver>
+
+        <!-- 开机自启的落地服务：广播不能直接拉 Activity，靠前台服务拿豁免 -->
+        <service
+            android:name=".BootService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
+
+        <!-- 检测升级：把缓存里的 apk 交给系统安装器 -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
+
+        <!-- 夏杰语音（com.peasun.aispeech）识别完会按这两个 action 来叫我们 -->
+        <service
+            android:name=".LiveVoiceService"
+            android:exported="true"
+            android:foregroundServiceType="shortService">
+            <intent-filter>
+                <action android:name="com.peasun.aispeech.action.live" />
+                <action android:name="com.peasun.aispeech.action.video" />
+                <action android:name="com.peasun.aispeech.action.app.register.require" />
+            </intent-filter>
+        </service>
     </application>
 
 </manifest>

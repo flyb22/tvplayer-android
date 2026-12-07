@@ -27,8 +27,8 @@ android {
         applicationId "com.iptv.tvplayer"
         minSdk 21
         targetSdk 34
-        versionCode 152
-        versionName "16.6"
+        versionCode 322
+        versionName "28.31"
 
         ndk {
             // 只留电视盒子和手机都有的两种架构，省体积
@@ -73,6 +73,13 @@ dependencies {
     implementation 'androidx.media3:media3-datasource-okhttp:1.3.1'
     implementation 'com.squareup.okhttp3:okhttp:4.12.0'
     implementation 'com.github.bumptech.glide:glide:4.16.0'
+    // 设置页那个二维码：纯 Java 的 QR 编码器，几 MB 都不到
+    implementation 'com.google.zxing:core:3.5.3'
     // 离线关键词识别（sherpa-onnx）：5MB 模型，说出台名即命中，不联网不上传
     implementation 'com.xdcobra.sherpa:sherpa-onnx:1.12.24:java@aar'
+    // IJK 内核：ffmpeg 软解，遇到不规范的 HLS 分片会丢帧接着播，不像 Exo 整条报错
+    implementation 'tv.danmaku.ijk.media:ijkplayer-java:0.8.8'
+    implementation 'tv.danmaku.ijk.media:ijkplayer-arm64:0.8.8'
+    implementation 'tv.danmaku.ijk.media:ijkplayer-armv7a:0.8.8'
 }
+

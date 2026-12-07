@@ -1,0 +1,36 @@
+plugins {
+    id 'com.android.application'
+}
+
+// 这个模块唯一目的：占住 com.peasun.aispeechgl 这个包名。
+// 盒子系统里的 Cmremote 按语音键时，硬编码去拉
+//   com.peasun.aispeechgl/com.peasun.aispeech.aimic.AIMicService
+// 而盒子上只装的是大陆版 com.peasun.aispeech，所以永远 not found，语音数据无处可去。
+// 这里接住调用，原样转给大陆版的同名组件。
+android {
+    namespace 'com.peasun.aispeechgl'
+    compileSdk 34
+
+    defaultConfig {
+        applicationId 'com.peasun.aispeechgl'
+        minSdk 21
+        targetSdk 34
+        versionCode 1
+        versionName "1.0"
+    }
+
+    buildTypes {
+        debug {
+            minifyEnabled false
+        }
+        release {
+            minifyEnabled false
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}

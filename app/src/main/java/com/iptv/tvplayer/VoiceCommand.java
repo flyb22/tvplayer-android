@@ -358,10 +358,11 @@ public class VoiceCommand {
                 return c;
             }
             try {
-                int idx = Integer.parseInt(num) - 1;
-                if (channels != null && idx >= 0 && idx < channels.size()) {
+                // index 现在存的是「全局台号」（从 1 开始），和列表左侧数字、数字键同一套
+                int no = Integer.parseInt(num);
+                if (no > 0) {
                     c.type = INDEX;
-                    c.index = idx;
+                    c.index = no;
                     return c;
                 }
             } catch (NumberFormatException ignored) {

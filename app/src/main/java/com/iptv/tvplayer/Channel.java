@@ -8,6 +8,12 @@ public class Channel {
     /** 播放地址会在载入清单后做一次规范化，所以这里不能是 final */
     public String url;
 
+    /**
+     * 全局频道号：跨分组连续编排，从 1 开始，切分组不变。
+     * 数字键换台、列表左侧显示的序号、OSD 上的台号都用这个值。
+     */
+    public int no;
+
     public Channel(String name, String logo, String group, String url) {
         this.name = name == null ? "" : name;
         this.logo = logo == null ? "" : logo;

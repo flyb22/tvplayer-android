@@ -126,4 +126,22 @@
         android:textSize="14sp"
         android:visibility="gone" />
 
+    <!-- 出画面后左下角常驻的一行小字：当前用的是官网网页还是第几条直播源 -->
+    <TextView
+        android:id="@+id/srcTag"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="bottom|start"
+        android:layout_marginLeft="24dp"
+        android:layout_marginBottom="20dp"
+        android:background="@drawable/hint_bg"
+        android:alpha="0.88"
+        android:paddingLeft="10dp"
+        android:paddingTop="3dp"
+        android:paddingRight="10dp"
+        android:paddingBottom="3dp"
+        android:textColor="#BFD8FF"
+        android:textSize="14sp"
+        android:visibility="gone" />
+
 </FrameLayout>

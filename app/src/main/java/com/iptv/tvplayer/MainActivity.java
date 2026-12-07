@@ -82,8 +82,14 @@ public class MainActivity extends AppCompatActivity implements MenuOverlay.Host 
     private RecyclerView listView;
     private RecyclerView groupView;
     private GroupAdapter groupAdapter;
-    /** 当前选中的分组，null = 全部 */
+    /** 当前选中的分组，null = 收藏 */
     private String currentGroup = null;
+    /** 分组栏第一项的固定名字：收藏夹（频道存在本机偏好里） */
+    static final String FAV = "收藏";
+    /** 收藏的台名，存在本机 pref 里，跟直播源换了也还在 */
+    private final java.util.LinkedHashSet<String> favs = new java.util.LinkedHashSet<>();
+    /** 台名 → 台号（同名台取最靠前那个号），收藏视图里补号用 */
+    private final java.util.HashMap<String, Integer> nameNo = new java.util.HashMap<>();
     /** 分组栏当前显示的名字，算宽度时要用 */
     private final List<String> groupLabels = new ArrayList<>();
     /** 首次加载完成后自动把焦点放到频道上，只做一次 */
@@ -118,6 +124,11 @@ public class MainActivity extends AppCompatActivity implements MenuOverlay.Host 
             if (host == null || path == null || path.contains("/proxy/")) {
                 return r;
             }
+            // 只对局域网里的源猜端口：公网 CDN（芒果、快手这些）根本没有 8082/1905，
+            // 猜出来的只是几条必然超时的废地址，白等 15 秒
+            if (!isLanHost(host)) {
+                return r;
+            }
             int i = path.lastIndexOf('/');
             if (i < 0 || i == path.length() - 1) {
                 return r;
@@ -140,6 +151,31 @@ public class MainActivity extends AppCompatActivity implements MenuOverlay.Host 
         return r;
     }
     private int srcIndex = 0;
+    /** 当前是否在播「源列表第 0 条」＝官网直播页；false 表示在播源里的 m3u */
+    private boolean useOfficial = false;
+
+    /** 局域网地址判断：这类源才可能在 8082/1905 上另开代理端口 */
+    private static boolean isLanHost(String host) {
+        if (host == null) {
+            return false;
+        }
+        String h = host.toLowerCase();
+        if ("localhost".equals(h) || h.endsWith(".local")) {
+            return true;
+        }
+        if (h.startsWith("192.168.") || h.startsWith("10.") || h.startsWith("127.")) {
+            return true;
+        }
+        if (h.startsWith("172.")) {
+            try {
+                int s = Integer.parseInt(h.split("\\.")[1]);
+                return s >= 16 && s <= 31;
+            } catch (Throwable ignored) {
+                return false;
+            }
+        }
+        return false;
+    }
 
     /* ---- 换台提示条 ---- */
     private View osdBar;
@@ -160,6 +196,29 @@ public class MainActivity extends AppCompatActivity implements MenuOverlay.Host 
     private TextView status;
     private TextView nowPlaying;
     private TextView voiceHint;
+    private TextView srcTag;        // 出画面后左下角那行「当前：官网网页 / 直播源 1」
+
+    /** 播放界面连按返回的计数：1.5 秒内第 4 下直接退出，单按才弹「设置 / 退出」 */
+    private int backBurst;
+    private long backBurstAt;
+    private final Runnable exitMenuDelay = new Runnable() {
+        @Override
+        public void run() {
+            backBurst = 0;
+            showExitMenu();
+        }
+    };
+    private final Runnable hideSrcTagTask = new Runnable() {
+        @Override public void run() {
+            if (srcTag == null) return;
+            srcTag.animate().cancel();
+            srcTag.animate().alpha(0f).setDuration(500).withEndAction(new Runnable() {
+                @Override public void run() {
+                    if (srcTag != null) srcTag.setVisibility(View.GONE);
+                }
+            }).start();
+        }
+    };
 
     private SpeechRecognizer sr;
     private OfflineAsr asr;
@@ -175,6 +234,8 @@ public class MainActivity extends AppCompatActivity implements MenuOverlay.Host 
     private boolean usingBackup = false;
     private boolean usingBak2 = false;           // 当前清单是从「备用源 2」来的
     private String pendingName = null;
+    /** 调试：--es group 分组名 启动后先切到这一分组，验证「跨选分类」 */
+    private String debugGroup = null;
     private float volume = 1f;
     private float lastVolume = 1f;               // 静音前那次音量，取消静音用
     private boolean tvMode;
@@ -183,20 +244,57 @@ public class MainActivity extends AppCompatActivity implements MenuOverlay.Host 
     /* ---- 返回键菜单里的各项设置 ---- */
     private MenuOverlay menu;
     private android.widget.VideoView sysView;   // 系统播放器引擎，兼容性最强
+    /**
+     * IJK 引擎（ffmpeg 内核）。IPTV 的源经常有不规范的分片、跳变的时间戳，
+     * ExoPlayer 遇到会整条流报错重载，IJK 是丢帧接着播，观感上就是"不断"。
+     */
+    private android.view.SurfaceView ijkView;
+    private tv.danmaku.ijk.media.player.IjkMediaPlayer ijk;
+    /**
+     * 「我的電視·一」用的就是这个路子：把地址丢给 WebView 里的 HTML5 video，
+     * 播放交给 Chromium 媒体管线。它连一个 native 播放器都没带，靠的就是这套。
+     */
+    private android.webkit.WebView webView;
+    private boolean webPlaying;
+    /** 本次网页档加载的是官网直播页（而不是内联 HTML 直链） */
+    private boolean webPageMode;
+    /** 官网直播页这次试过没成功，同一个台别再重复试，直接走直链 */
+    private boolean webPageFailed;
+    private String webPageFailedFor;
+    /** 网页档播不了时临时改走「智能解码」那条链（Exo → 系统 → IJK），不改用户选的档位 */
+    private boolean webToSmart;
     private android.media.MediaPlayer sysMp;    // VideoView 内部的播放器，用来调音量
     private int engine = 0;                     // 0 ExoPlayer / 1 系统播放器（由 decoderMode 派生）
     private int decoderMode = 4;                // 0软解 1硬解 2原生 3内置 4智能 5自动 6兼容
     private boolean autoFallback = true;        // 「智能」：ExoPlayer 播不了时自动换系统播放器
     private boolean autoBackup = true;          // 主源全部失败后自动切备用源
-    private boolean autoDowngraded = false;     // 本轮已自动降级到系统播放器
+    /**
+     * 智能模式的本轮自动降级档位：0 没降过 / 1 已退到系统播放器 / 2 已退到 IJK。
+     * 只增不减，避免「Exo 失败→系统→Exo」来回弹。
+     */
+    private int autoLevel = 0;
     private int resizeMode = 1;                 // 0 全屏 1 原始比例 2 16:9 3 4:3
     private boolean softDecode = false;         // 解码方式：false 自动 / true 优先软解
     private int timeoutSec = 15;                // 超时换源秒数，0 = 不换
+    // 官网直播页单独给的时间：页面加载 + 播放器初始化 + 拿 token 都比直链慢，
+    // 真机（我的電視·一）也是要十几秒才出画面的，所以不跟着 m3u 的 15 秒走
+    private static final int WEB_WAIT_SEC = 45;
+    /** 用户手动按左右键切到官网页：这一次不受「失败过只等 12 秒」的限制，给满 WEB_WAIT_SEC */
+    private volatile boolean webManualPick = false;
+    /** 官网页出画面时回传的页面身份（URL|标题|正文），用来核对台标 */
+    private volatile String webIdentText = null;
+    private static final int SRC_TAG_MS = 5000;   // 左下角「当前：…」提示显示时长
     private final Set<String> hiddenGroups = new HashSet<>();
     private boolean showListOnStart = false;
     private boolean showInfo = false;    // 频道名浮层，默认不显示
     /** 多源线路口径：false=只算同一分组内的同名（对齐 主流播放器），true=整个清单同名都算 */
     private boolean mergeAllLines = true;
+    /** 自动挑线：优先直连、把中继(relay)排到最后。关掉就严格按清单顺序播 */
+    private boolean smartPick = false;
+    /** 跨组借线：本组线路全挂了，再借用别的分组里同名台的地址（列表显示不变） */
+    private boolean borrowGroup = false;
+    /** 跨源借线：借用同一服务 /txt 端点和备用源里的同名台地址 */
+    private boolean borrowSrc = false;
 
     /** 节目单：频道显示名 → 当前/下一档 */
     private final java.util.Map<String, EpgUtil.Now> epg = new java.util.HashMap<>();
@@ -228,8 +326,10 @@ public class MainActivity extends AppCompatActivity implements MenuOverlay.Host 
     private float menuDragStartY = 0;
     private boolean menuScrolled = false;         // 这次手势确实滚动过（松开就不当点击）
     private int timeoutTries = 0;                // 这个台已经因为超时换过几次线路
+    private int cooldownRetry = 0;               // 源站在冷却/限流时等一会儿重试了几次
     private int playSeq = 0;                     // 播放序号，用来作废过期的延时回调
     private boolean rememberLine = false;        // 记忆多源：记住每个台上次用的线路
+    private boolean webSlotMem = true;           // 记住能播的官网页是哪一套（0 央视频 / 1 央视网）
     private String lastHeard = "";               // 这次语音听到的字，提示条上对照用
     private boolean voiceDone = false;           // 本轮语音已出结果/已判无声音，停刷电平条
     private final StringBuilder digitBuf = new StringBuilder();   // 数字键跳台累计
@@ -237,10 +337,323 @@ public class MainActivity extends AppCompatActivity implements MenuOverlay.Host 
     private android.widget.TextView digitNumView, digitNameView;
     private boolean firstFrameShown = false;     // 这一条线路是否真的出画面了
     private boolean rememberLast = true;
+    /** 自动选麦：录音前自动挑那个真正有信号的输入设备（关掉就用系统默认路由） */
+    private boolean autoMic = true;
+    /** 语音换台：按住遥控器语音键说话换台；关掉后语音键不再触发识别 */
+    private boolean voiceCmd = true;
+    /** 语音键交给夏杰语音：开着时本 App 不抢语音键，避免两个提示、两路抢麦 */
+    private boolean voiceBySharjeck = true;
+    /** 语音麦桥总开关：关掉后桥不再转发按键，等于语音键失效 */
+    private boolean voiceBridge = true;
+    /** 高精度离线识别：用 SenseVoice 大模型，慢但准；关掉用 paraformer-small */
+    private boolean asrHighAcc = true;
+    /** 识别方式：true=关键词（v17.1 那套 5MB 词表匹配，喊台名最准），false=整句识别 */
+    private boolean asrKeyword = true;
+    /** 网页档优先走电视台官网直播页（更稳，代价是首屏慢一点、页面可能带广告层） */
+    private boolean webOfficial = true;
+    /** 这台机器有没有可用的系统 WebView（部分电视盒子把它阉掉了，网页档会直接黑屏） */
+    private boolean webViewUsable = true;
+    /** 上次因网页卡住触发重播的时间，防止脚本反复上报把降级链打乱 */
+    private long lastWebStallAt = 0;
+    /** 这个台是不是已经换用过「另一套官网页」（央视：央视频 → 央视网） */
+    private boolean webAltUsed = false;
+    /** 现在播的是第几套官网页：0 = 首选（央视频），1 = 备选（央视网） */
+    private int webPageSlot = 0;
+
+    /** 官网页开始加载的时刻，用来限制「有进展就续命」的总时长 */
+    private long webPageStartAt = 0;
+    /**
+     * 官网页在慢慢起播（央视频那套要拉 wasm、拿 token、建 MSE，实测 30 秒上下才出第一帧），
+     * 这时候超时看门狗不能一刀切。只要页面里的 video 已经在缓冲（readyState>0 或走的是 MSE 的 blob:），
+     * 就把超时往后推，最多推到总时长 90 秒。
+     */
+    private final Runnable webProgressTask = new Runnable() {
+        @Override
+        public void run() {
+            if (!webPageMode || webView == null || firstFrameShown) {
+                return;
+            }
+            try {
+                webView.evaluateJavascript(
+                        "(function(){var vs=document.querySelectorAll('video');var b=0;"
+                                + "for(var i=0;i<vs.length;i++){var v=vs[i];"
+                                + "if(v.readyState>b)b=v.readyState;"
+                                + "var s=v.currentSrc||v.src||'';"
+                                + "if(s.indexOf('blob:')===0&&b<1)b=1;"
+                                + "if(v.currentTime>0.05&&b<2)b=2;}"
+                                + "return ''+b;})()",
+                        new android.webkit.ValueCallback<String>() {
+                            @Override
+                            public void onReceiveValue(String s) {
+                                try {
+                                    int b = Integer.parseInt(s.replace("\"", "").trim());
+                                    long elapsed = System.currentTimeMillis() - webPageStartAt;
+                                    if (b >= 1 && elapsed < 90000) {
+                                        android.util.Log.i("PLAY", "官网页还在缓冲（rs=" + b
+                                                + "，" + (elapsed / 1000) + "s），超时续 15 秒");
+                                        ui.removeCallbacks(srcTimeoutTask);
+                                        ui.postDelayed(srcTimeoutTask, 15000L);
+                                    }
+                                } catch (Throwable ignored) {
+                                }
+                                if (webPageMode && !firstFrameShown) {
+                                    ui.postDelayed(webProgressTask, 4000);
+                                }
+                            }
+                        });
+            } catch (Throwable ignored) {
+            }
+        }
+    };
+    /** 绑定到 WebView 的 JS 桥，看门狗要直接调它 */
+    private WebBridge webBridge;
+    /** Java 侧看门狗：不依赖页面里的脚本，自己每 3 秒问一次时间轴 */
+    private double webPollMax = -1;
+    private long webPollAt = 0;
+    private final Runnable webPollTask = new Runnable() {
+        @Override
+        public void run() {
+            if (!webPageMode || !firstFrameShown || webView == null) {
+                return;
+            }
+            try {
+                webView.evaluateJavascript(
+                        "(function(){var vs=document.querySelectorAll('video');var t=-1;"
+                                + "for(var i=0;i<vs.length;i++){var w=vs[i];"
+                                + "if(!w.ended&&w.currentTime>t)t=w.currentTime;}"
+                                + "return t+'/'+vs.length;})()",
+                        new android.webkit.ValueCallback<String>() {
+                            @Override
+                            public void onReceiveValue(String s) {
+                                try {
+                                    if (s != null && s.indexOf('/') > 0) {
+                                        String v = s.replace("\"", "");
+                                        double t = Double.parseDouble(
+                                                v.substring(0, v.indexOf('/')));
+                                        long now = System.currentTimeMillis();
+                                        if (t > webPollMax + 0.2) {
+                                            webPollMax = t;
+                                            webPollAt = now;
+                                        } else if (webPollAt > 0 && now - webPollAt > 5000) {
+                                            webPollAt = now;
+                                            android.util.Log.i("PLAY", "看门狗：时间轴 5 秒没动");
+                                            if (webBridge != null) {
+                                                webBridge.webPageStall();
+                                            }
+                                        }
+                                    }
+                                } catch (Throwable ignored) {
+                                }
+                                ui.postDelayed(webPollTask, 2000);
+                            }
+                        });
+            } catch (Throwable ignored) {
+                ui.postDelayed(webPollTask, 2000);
+            }
+        }
+    };
+
+    /**
+     * 语音麦桥在按下/松开语音键时发来的闪避通知。
+     * 盒子的麦就在电视旁边，说话时电视伴音会被一起录进去，识别结果常常变成电视里正在播的台词。
+     * 收令就把自己播放器的音量降到 0，从声源上掐掉电视声音，比压系统音量干净得多。
+     */
+    private final android.content.BroadcastReceiver duckRx = new android.content.BroadcastReceiver() {
+        @Override
+        public void onReceive(android.content.Context c, Intent i) {
+            boolean on = i != null && i.getBooleanExtra("on", true);
+            try {
+                if (player != null) {
+                    player.setVolume(on ? 0f : volume);
+                }
+                if (sysMp != null) {
+                    float v = on ? 0f : volume;
+                    sysMp.setVolume(v, v);
+                }
+                if (ijk != null) {
+                    float v = on ? 0f : volume;
+                    ijk.setVolume(v, v);
+                }
+            } catch (Throwable ignored) {
+            }
+            android.util.Log.i("VOICEHOLD", "电视声闪避 on=" + on + " 当前音量=" + volume);
+        }
+    };
+
+    /**
+     * 夏杰语音叫过来的指令会走到这里：说「湖南卫视」就是 channel=湖南卫视，
+     * 说「下一个」之类就是 cmd=next。App 已经在前面时也能直接换台。
+     */
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        if (intent == null) {
+            return;
+        }
+        // 每次被叫起来顺手补一次登记（内部有 30 秒限流）
+        LiveVoiceService.registerToSharjeck(this);
+        String ch = intent.getStringExtra("channel");
+        if (ch != null && !ch.trim().isEmpty()) {
+            String n = ch.trim();
+            if (all.isEmpty()) {
+                pendingName = n;
+                return;
+            }
+            Channel c = null;
+            if (n.matches("\\d{1,4}")) {
+                c = findByNumber(Integer.parseInt(n));
+            }
+            if (c == null) {
+                c = findByName(all, n);
+            }
+            if (c == null && n.length() > 1 && n.endsWith("台")) {
+                c = findByName(all, n.substring(0, n.length() - 1));
+            }
+            if (c != null) {
+                // 和手动换台一个姿势：侧栏同步过去，底部出频道条
+                syncSidebarTo(c);
+                play(c, false);
+            } else {
+                showHint("没找到频道：" + n);
+            }
+            return;
+        }
+        String cmd = intent.getStringExtra("cmd");
+        if (cmd != null) {
+            String s = cmd.toLowerCase();
+            // 调试用：查 HFP 连接并拉起 SCO，看遥控器是否走通话链路
+            if (s.contains("scoprobe")) {
+                ScoProbe.run(this);
+                return;
+            }
+            // 调试用：被动监听遥控器所有通知特征，等它自己吐音频
+            if (s.contains("blesniff")) {
+                BleSniff.run(this);
+                return;
+            }
+            // 调试用：从 HDMI 放一段 wav，供盒子麦克风自测
+            if (s.contains("playwav")) {
+                String p = getIntent().getStringExtra("path");
+                PlayWav.play(this, p == null ? "/sdcard/tjty.wav" : p);
+                return;
+            }
+            // 调试用：录音路由对拍（逐设备 × 采样率，带自激）
+            if (s.contains("micprobe5")) {
+                MicProbe5.run(this);
+                return;
+            }
+            // 调试用：音频设备/麦克风状态全量诊断
+            if (s.contains("audiodiag")) {
+                AudioDiag.run(this);
+                return;
+            }
+            // 调试用：订阅遥控器 BLE 语音通道（fd12），试收音频流
+            if (s.contains("blevoice")) {
+                BleVoice.run(this);
+                return;
+            }
+            // 调试用：蓝牙语音探针，列出遥控器所有 GATT 服务/特征
+            if (s.contains("bleprobe")) {
+                BleProbe.run(this);
+                return;
+            }
+            // 调试用：am start --es cmd menu 直接拉开右边设置面板
+            if (s.contains("menu")) {
+                openSettingsPanel();
+                return;
+            }
+            // 调试用：am start --es cmd lines 只看当前台收进几条线路
+            if (s.contains("lines")) {
+                if (current != null) {
+                    collectSources(current);
+                }
+                android.util.Log.i("LINE", "手动 dump：线路数=" + srcList.size() + " 命中=" + srcIndex);
+                for (int i = 0; i < srcList.size(); i++) {
+                    android.util.Log.i("LINE", "  [" + (i + 1) + "] " + srcList.get(i).group
+                            + " " + srcList.get(i).url);
+                }
+                return;
+            }
+            if (s.contains("micprobe4")) {
+                MicProbe.runDual(this);
+                return;
+            }
+            if (s.contains("micprobe3")) {
+                new Thread(new Runnable() {
+                    @Override
+                    public void run() {
+                        MicProbe.runKeepAlive(MainActivity.this);
+                    }
+                }, "probe3").start();
+                return;
+            }
+            // 调试用：两种录音绕行方案对比（重建 AudioRecord / MediaRecorder）
+            if (s.contains("micprobe2")) {
+                new Thread(new Runnable() {
+                    @Override
+                    public void run() {
+                        MicProbe.runRestart(MainActivity.this);
+                        MicProbe.runMediaRecorder(MainActivity.this, 10);
+                    }
+                }, "probe2").start();
+                return;
+            }
+            // 调试用：边播人声边录音，验证麦克风到底能不能收到声音
+            if (s.contains("playtest")) {
+                MicProbe.runWithPlayback(this,
+                        new java.io.File(getExternalFilesDir(null), "tvtest.wav"), 5000);
+                return;
+            }
+            if (s.contains("loopplay")) {
+                MicProbe.runWithPlayback(this,
+                        new java.io.File(getExternalFilesDir(null), "tvtest.wav"), 25000);
+                return;
+            }
+            // 调试用：麦克风通路自检，7 种录音源各录 1.5 秒报电平
+            if (s.contains("micprobe")) {
+                MicProbe.run(this);
+                return;
+            }
+            // 调试用：am start --es cmd voice 就能单独试语音链路，不用去按遥控器
+            if (s.contains("voice") || s.contains("语音")) {
+                startVoiceEntry();
+                return;
+            }
+            // 调试用：识别 files/tvtest.wav 并直接走一遍换台，核对模型与匹配全链路
+            if (s.contains("asrtest")) {
+                new Thread(new Runnable() {
+                    @Override
+                    public void run() {
+                        java.io.File f = new java.io.File(getExternalFilesDir(null), "tvtest.wav");
+                        android.util.Log.i("SENSE", "开始识别文件 " + f.getAbsolutePath()
+                                + " 存在=" + f.exists());
+                        final String t = SenseAsr.recognizeWav(MainActivity.this, f);
+                        android.util.Log.i("SENSE", "文件结果=" + t);
+                        if (t != null) {
+                            runOnUiThread(new Runnable() {
+                                @Override
+                                public void run() {
+                                    switchByVoiceText(t);
+                                }
+                            });
+                        }
+                    }
+                }, "asrtest").start();
+                return;
+            }
+            if (s.contains("next") || s.contains("下一") || s.contains("下个")) {
+                step(1);
+            } else if (s.contains("prev") || s.contains("上一") || s.contains("上个")) {
+                step(-1);
+            }
+        }
+    }
 
     @Override
     protected void onCreate(@Nullable Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        INSTANCE = this;
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         setContentView(R.layout.activity_main);
         // 支持从外部直接点名开台：
@@ -252,6 +665,27 @@ public class MainActivity extends AppCompatActivity implements MenuOverlay.Host 
             }
         } catch (Throwable ignored) {
         }
+        // 向「夏杰语音」登记：盒子上的语音键是它接管的，登记过它才会把
+        // 「湖南卫视」这类指令发给我们（见 LiveVoiceService 里的说明）
+        LiveVoiceService.registerToSharjeck(this);
+        // 语音麦桥在按下语音键时会让本机播放器静音，掐掉电视伴音干扰
+        try {
+            android.content.IntentFilter duckFilter =
+                    new android.content.IntentFilter("com.iptv.tvplayer.action.DUCK");
+            try {
+                unregisterReceiver(duckRx);
+            } catch (Throwable ignored) {
+            }
+            if (android.os.Build.VERSION.SDK_INT >= 33) {
+                registerReceiver(duckRx, duckFilter, android.content.Context.RECEIVER_EXPORTED);
+            } else {
+                registerReceiver(duckRx, duckFilter);
+            }
+        } catch (Throwable t) {
+            android.util.Log.i("VOICEHOLD", "注册闪避广播失败：" + t);
+        }
+        // 离线识别模型的加载挪到 loadSettings 之后：
+        // 语音键交给夏杰时根本不加载，省掉 20 秒启动开销和几十 MB 内存
         // 兜底：有些设备把滚轮送在 DecorView 这一层，Activity 的分发口未必先拿到
         getWindow().getDecorView().setOnGenericMotionListener(
                 new View.OnGenericMotionListener() {
@@ -272,18 +706,32 @@ public class MainActivity extends AppCompatActivity implements MenuOverlay.Host 
                     }
                 });
         hideSystemBars();
+        // 遥控器长按要连走，只能直接读输入设备：这台盒子的输入栈会把「按住 4 秒」
+        // 压成一次「按下-抬起」，App 层永远看不到长按
+        startKeyWatch();
 
         tvMode = getResources().getConfiguration().smallestScreenWidthDp >= 600;
 
         playerView = findViewById(R.id.playerView);
         listView = findViewById(R.id.listView);
+        FastScrollBar fastScroll = findViewById(R.id.fastScroll);
+        if (fastScroll != null) {
+            fastScroll.attach(listView);
+        }
         sidebar = findViewById(R.id.sidebar);
+        // 标题后面挂个小字版本号，一眼看出盒子装的是哪一版
+        TextView ver = findViewById(R.id.appVer);
+        if (ver != null) {
+            String v = appVersion();
+            ver.setText("v" + v);
+        }
         btnMenu = findViewById(R.id.btnMenu);
         btnVoice = findViewById(R.id.btnVoice);
         searchBox = findViewById(R.id.searchInput);
         status = findViewById(R.id.status);
         nowPlaying = findViewById(R.id.nowPlaying);
         voiceHint = findViewById(R.id.voiceHint);
+        srcTag = findViewById(R.id.srcTag);
         btnSettings = findViewById(R.id.btnSettings);
         osdBar = findViewById(R.id.osdBar);
         osdNumber = findViewById(R.id.osdNumber);
@@ -305,10 +753,108 @@ public class MainActivity extends AppCompatActivity implements MenuOverlay.Host 
         vp.addView(sysView, Math.min(vp.indexOfChild(playerView) + 1, vp.getChildCount()), vlp);
         sysView.setVisibility(View.GONE);
 
+        // IJK 引擎画在自己的 SurfaceView 上，跟上面两个引擎一样叠满屏，按需切显示
+        ijkView = new android.view.SurfaceView(this);
+        ijkView.setVisibility(View.GONE);
+        vp.addView(ijkView, Math.min(vp.indexOfChild(sysView) + 1, vp.getChildCount()), vlp);
+
+        // WebView 引擎：跟「我的電視·一」一样，交给 Chromium 的 HTML5 video 播
+        // 有些盒子的 WebView 内核是坏的（缺 so、被删过 oat、或者内核跟系统的图形栈不兼容），
+        // 一构造就抛异常。那种机器上宁可没有网页档，也不能让整个播放界面跟着崩，
+        // 所以这里从头到尾兜住异常，失败就标记 webViewUsable=false，直接走本地解码
+        if (android.os.Build.VERSION.SDK_INT < 26) {
+            // Android 7 这一代盒子：系统 WebView 是 Chromium 5x 的老内核，解析不了央视频那套页面；
+            // 换成新版内核又会把这代 Amlogic 的 surfaceflinger 带崩（整个盒子重启）。
+            // 这种机器上干脆不建 WebView，网页档直接停用，一律走本地解码
+            webView = null;
+            webViewUsable = false;
+            android.util.Log.i("PLAY", "Android 7 及以下不启用 WebView 网页档");
+        } else {
+        try {
+        webView = new android.webkit.WebView(this);
+        // 打开远程调试：adb forward 到 localhost:9222 就能看页面 DOM，排查"有画面但错台"用
+        try {
+            android.webkit.WebView.setWebContentsDebuggingEnabled(true);
+        } catch (Throwable ignored) {
+        }
+        webView.setBackgroundColor(0xFF000000);
+        webView.setVisibility(View.GONE);
+        android.webkit.WebSettings ws = webView.getSettings();
+        ws.setJavaScriptEnabled(true);
+        // 没有用户手势也要能自动播
+        ws.setMediaPlaybackRequiresUserGesture(false);
+        ws.setDomStorageEnabled(true);
+        // 用桌面版 Chrome 的 UA 去要页面。央视这类官网播放器按 UA 分流：
+        // 认出 WebView/手机 UA 时给的那套播放器（或者干脆不给流）经常起不来，
+        // 桌面 UA 拿到的就是它自己在电脑上放的那套，最接近「网页能看」的状态。
+        // 这里跟「我的電視·一」用同一串 Mac Chrome UA —— 它连央视频那套播放器都能起来
+        try {
+            ws.setUserAgentString("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)"
+                    + " AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36");
+        } catch (Throwable ignored) {
+        }
+        // 官网直播页是 https 里套 http 的流，不禁混合内容会直接黑屏
+        ws.setMixedContentMode(android.webkit.WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
+        // 先探一下这台机器有没有 WebView 内核。运营商盒子阉掉 WebView 的不在少数，
+        // 那种机器上网页档只会黑到底，不如一开始就绕开，直接走本地解码
+        try {
+            if (android.os.Build.VERSION.SDK_INT >= 26) {
+                webViewUsable = android.webkit.WebView.getCurrentWebViewPackage() != null;
+            }
+            if (!webViewUsable) {
+                android.util.Log.i("PLAY", "系统没有可用 WebView，网页档这次不用");
+            } else {
+                android.util.Log.i("PLAY", "WebView 内核：" + webView.getSettings().getUserAgentString());
+            }
+        } catch (Throwable t) {
+            webViewUsable = false;
+        }
+        webView.addJavascriptInterface(webBridge = new WebBridge(), "ANDROID");
+        // 调试用：把页面 console 全打到 logcat（tag TVPJS），官网页为什么起不来全靠这个
+        webView.setWebChromeClient(new android.webkit.WebChromeClient() {
+            @Override
+            public boolean onConsoleMessage(android.webkit.ConsoleMessage cm) {
+                android.util.Log.i("TVPJS", cm.messageLevel() + " " + cm.message()
+                        + " @" + cm.sourceId() + ":" + cm.lineNumber());
+                return true;
+            }
+        });
+        webView.setWebViewClient(new android.webkit.WebViewClient() {
+            @Override
+            public void onPageCommitVisible(android.webkit.WebView v, String url) {
+                // 页面一露脸就注入黑幕，别等 onPageFinished（那会儿导航栏已经被看到了）
+                if (webPageMode) {
+                    try {
+                        v.evaluateJavascript(WebSource.CLEAN_JS, null);
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+
+            @Override
+            public void onPageFinished(android.webkit.WebView v, String url) {
+                // 官网页加载完再补一次：把 video 拉全屏、清遮罩、强制自动播
+                if (webPageMode) {
+                    try {
+                        v.evaluateJavascript(WebSource.CLEAN_JS, null);
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+        });
+        vp.addView(webView, Math.min(vp.indexOfChild(ijkView) + 1, vp.getChildCount()), vlp);
+        } catch (Throwable tw) {
+            android.util.Log.w("PLAY", "WebView 初始化失败，网页档停用：" + tw);
+            webViewUsable = false;
+            webView = null;
+        }
+        }
+
         // 播放界面滚轮调音量：画面这块由 playerView / sysView / 它们的父容器各挂一道，
         // 指针落在画面上时事件被谁接住都能处理，不用只指望 Activity 那一层
         bindScrollVolume(playerView);
         bindScrollVolume(sysView);
+        bindScrollVolume(ijkView);
         bindScrollVolume(vp);
 
         // 点一下画面也能叫出频道菜单（手机上最直觉，电视上确定键同理）
@@ -356,6 +902,16 @@ public class MainActivity extends AppCompatActivity implements MenuOverlay.Host 
         };
         playerView.setOnTouchListener(tapForMenu);
         sysView.setOnTouchListener(tapForMenu);
+        ijkView.setOnTouchListener(tapForMenu);
+        // 网页档的整个画面都是 HTML，点击会被页面自己吃掉，
+        // 挂上同一套判定，点一下照样叫出侧栏；顺便让 WebView 不抢焦点，
+        // 遥控的方向键/确认键才能回到 Activity
+        if (webView != null) {
+        webView.setOnTouchListener(tapForMenu);
+        webView.setFocusable(false);
+        webView.setFocusableInTouchMode(false);
+        webView.setClickable(false);
+        }
 
         // 屏幕右上角的时间，默认不显示，在「显示设置」里开
         clockView = new android.widget.TextView(this);
@@ -379,7 +935,39 @@ public class MainActivity extends AppCompatActivity implements MenuOverlay.Host 
                 // 选台后菜单自动收回去，直接看画面
                 hideSidebar();
             }
+
+            @Override
+            public void onLongPick(Channel ch) {
+                toggleFav(ch.name);
+            }
         });
+        adapter.setFavs(favs);
+        // 列表最上面一行再按↑ = 上到顶栏（搜索框），再按→ 就能到设置齿轮；
+        // 不然齿轮永远进不去
+        adapter.setOnTopEdge(new Runnable() {
+            @Override
+            public void run() {
+                if (btnSettings != null) {
+                    btnSettings.requestFocus();
+                } else if (searchBox != null) {
+                    searchBox.requestFocus();
+                }
+            }
+        });
+        loadFavs();
+        // 调试：--es fav 台名 直接塞一条收藏（多个用 | 分开），省得在模拟器上长按
+        if (getIntent() != null) {
+            String dbgFav = getIntent().getStringExtra("fav");
+            if (dbgFav != null && !dbgFav.isEmpty()) {
+                for (String f : dbgFav.split("\\|")) {
+                    if (!f.trim().isEmpty()) {
+                        favs.add(f.trim());
+                    }
+                }
+                saveFavs();
+                adapter.setFavs(favs);
+            }
+        }
         listView.setLayoutManager(new LinearLayoutManager(this));
         listView.setAdapter(adapter);
         adapterSetEpg();
@@ -403,6 +991,15 @@ public class MainActivity extends AppCompatActivity implements MenuOverlay.Host 
         });
         groupView.setLayoutManager(new LinearLayoutManager(this));
         groupView.setAdapter(groupAdapter);
+        // 分组栏第一个再按↑ = 上到顶栏，和频道列表一条规则
+        groupAdapter.setOnTopEdge(new Runnable() {
+            @Override
+            public void run() {
+                if (btnSettings != null) {
+                    btnSettings.requestFocus();
+                }
+            }
+        });
         groupView.setDescendantFocusability(android.view.ViewGroup.FOCUS_AFTER_DESCENDANTS);
         // 系统切换触摸模式时会吞掉第一下点击，这里自己按坐标兜底，点一下就切分组
         groupView.addOnItemTouchListener(new androidx.recyclerview.widget.RecyclerView.SimpleOnItemTouchListener() {
@@ -463,10 +1060,34 @@ public class MainActivity extends AppCompatActivity implements MenuOverlay.Host 
         srcMain = sp.getString("src", DEFAULT_SRC);
         srcBak = sp.getString("srcBak", DEFAULT_BAK);
         srcBak2 = sp.getString("srcBak2", "");
+        // 订阅列表优先：填了这一项就把所有地址合并成一个频道表，
+        // 同名台的多条来源自动变成左右键可切的线路
+        java.util.List<String> mu = splitUrls(sp.getString("sources", ""));
+        if (!mu.isEmpty()) {
+            srcMain = mu.get(0);
+        }
+        // 上游清单里的 /supplement 端点只在单源模式下补线路，多源合并时用不上
         if (sp.getInt("cfgVer", 1) < CFG_VER) {
             // 旧版本配置迁移入口：目前只记录版本号，旧偏好原样保留
             sp.edit().putInt("cfgVer", CFG_VER).apply();
         }
+
+        // 官网页地址表：先用上次存下的那份，再后台去看有没有新版本
+        String dbgMapUrl = getIntent() == null ? null : getIntent().getStringExtra("webmapurl");
+        if (dbgMapUrl != null && !dbgMapUrl.trim().isEmpty()) {
+            // 传 "-" 表示清空（调试用，恢复成「自动找主源同目录 webmap.txt」）
+            if ("-".equals(dbgMapUrl.trim())) {
+                sp.edit().remove("webmapUrl").remove("webmap").apply();
+            } else {
+                sp.edit().putString("webmapUrl", dbgMapUrl.trim()).apply();
+            }
+        }
+        String dbgMap = getIntent() == null ? null : getIntent().getStringExtra("webmap");
+        if (dbgMap != null && !dbgMap.trim().isEmpty()) {
+            sp.edit().putString("webmap", dbgMap).apply();
+        }
+        WebSource.loadMap(sp.getString("webmap", ""));
+        refreshWebMap();
 
         requestMicIfNeeded();
         registerAssistReceiver();
@@ -480,7 +1101,7 @@ public class MainActivity extends AppCompatActivity implements MenuOverlay.Host 
         btnVoice.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                startVoice();
+                startVoiceEntry();
             }
         });
         if (btnSettings != null) {
@@ -489,6 +1110,71 @@ public class MainActivity extends AppCompatActivity implements MenuOverlay.Host 
                 public void onClick(View v) {
                     startActivityForResult(
                             new Intent(MainActivity.this, SettingsActivity.class), REQ_SETTINGS);
+                }
+            });
+            // 顶栏三格（搜索框 / 齿轮 / 麦克风）之间用方向键自由走，别被列表连走逻辑拽回去
+            btnSettings.setOnKeyListener(new View.OnKeyListener() {
+                @Override
+                public boolean onKey(View v, int keyCode, KeyEvent ev) {
+                    if (ev.getAction() != KeyEvent.ACTION_DOWN) {
+                        return false;
+                    }
+                    stopNav();
+                    if (keyCode == KeyEvent.KEYCODE_DPAD_DOWN) {
+                        if (btnVoice != null) {
+                            btnVoice.requestFocus();
+                        }
+                        return true;
+                    }
+                    if (keyCode == KeyEvent.KEYCODE_DPAD_LEFT) {
+                        if (searchBox != null) {
+                            searchBox.requestFocus();
+                        }
+                        return true;
+                    }
+                    return false;
+                }
+            });
+        }
+        if (btnVoice != null) {
+            btnVoice.setOnKeyListener(new View.OnKeyListener() {
+                @Override
+                public boolean onKey(View v, int keyCode, KeyEvent ev) {
+                    if (ev.getAction() != KeyEvent.ACTION_DOWN) {
+                        return false;
+                    }
+                    stopNav();
+                    if (keyCode == KeyEvent.KEYCODE_DPAD_UP) {
+                        if (btnSettings != null) {
+                            btnSettings.requestFocus();
+                        }
+                        return true;
+                    }
+                    if (keyCode == KeyEvent.KEYCODE_DPAD_DOWN) {
+                        // 从顶栏下到频道列表第一条
+                        if (listView != null && listView.getAdapter() != null
+                                && listView.getAdapter().getItemCount() > 0) {
+                            listView.scrollToPosition(0);
+                            listView.postDelayed(new Runnable() {
+                                @Override
+                                public void run() {
+                                    androidx.recyclerview.widget.RecyclerView.ViewHolder vh =
+                                            listView.findViewHolderForAdapterPosition(0);
+                                    if (vh != null) {
+                                        vh.itemView.requestFocus();
+                                    }
+                                }
+                            }, 40);
+                        }
+                        return true;
+                    }
+                    if (keyCode == KeyEvent.KEYCODE_DPAD_LEFT) {
+                        if (searchBox != null) {
+                            searchBox.requestFocus();
+                        }
+                        return true;
+                    }
+                    return false;
                 }
             });
         }
@@ -509,6 +1195,52 @@ public class MainActivity extends AppCompatActivity implements MenuOverlay.Host 
         });
 
         loadSettings();
+        // 调试入口：--ei decoder 8 直接按指定解码档启动（7=IJK，8=网页），排查引擎问题用
+        try {
+            int dbgDecoder = getIntent() == null ? -1 : getIntent().getIntExtra("decoder", -1);
+            if (dbgDecoder >= 0 && dbgDecoder < decoderLabels().size()) {
+                decoderMode = dbgDecoder;
+                applyDecoderMode();
+                saveSettings();
+                android.util.Log.i("PLAY", "调试指定解码档：" + decoderMode + " → engine=" + engine);
+            }
+            String dbgCh = getIntent() == null ? null : getIntent().getStringExtra("chname");
+            if (dbgCh != null && !dbgCh.isEmpty()) {
+                pendingName = dbgCh;   // 按台名直接播，省得在列表里点
+            }
+            debugGroup = getIntent() == null ? null : getIntent().getStringExtra("group");
+            // 调试：--ei webfail 1 --es chname 台名  直接把「官网页失败次数」写进去，
+            // 用来验证「官网页放不出来的台，下次直接从线路起」这条分支；webfail 0 是清零。
+            // 再加 --el webfailage <毫秒> 可以把失败时间往前挪，验证 10 分钟冷静期过期
+            int dbgWf = getIntent() == null ? -1 : getIntent().getIntExtra("webfail", -1);
+            long dbgAge = getIntent() == null ? -1L : getIntent().getLongExtra("webfailage", -1L);
+            if ((dbgWf >= 0 || dbgAge >= 0) && dbgCh != null && !dbgCh.isEmpty()) {
+                android.content.SharedPreferences.Editor de =
+                        getSharedPreferences(PREF, MODE_PRIVATE).edit();
+                if (dbgWf >= 0) {
+                    de.putInt("webfail_" + dbgCh, dbgWf);
+                }
+                if (dbgAge >= 0) {
+                    de.putLong("webfailts_" + dbgCh, System.currentTimeMillis() - dbgAge);
+                } else if (dbgWf == 0) {
+                    de.remove("webfailts_" + dbgCh);
+                }
+                de.apply();
+                android.util.Log.i("PLAY", "调试写官网页失败计数 " + dbgCh + " = " + dbgWf
+                        + "，时间距今 " + (dbgAge / 60000L) + " 分钟");
+            }
+            // 调试/兜底：--es src <url> 直接把主源改掉
+            String dbgSrc = getIntent() == null ? null : getIntent().getStringExtra("src");
+            if (dbgSrc != null && !dbgSrc.trim().isEmpty()) {
+                getSharedPreferences(PREF, MODE_PRIVATE).edit()
+                        .putString("src", dbgSrc.trim()).putString("srcBak", "")
+                        .putInt("cfgVer", 2).apply();
+                android.util.Log.i("PLAY", "调试改主源 → " + dbgSrc.trim());
+            }
+        } catch (Throwable ignored) {
+        }
+        // 设置读完才知道开关状态，这里同步一次给语音麦桥
+        pushBridgeState();
         menu = new MenuOverlay(this, this);
 
         if (srcMain == null || srcMain.trim().isEmpty()) {
@@ -518,7 +1250,20 @@ public class MainActivity extends AppCompatActivity implements MenuOverlay.Host 
         } else {
             loadPlaylist(srcMain, srcBak, false);
         }
-        initOfflineAsr();
+        // 拼音表跟谁识别无关：夏杰回来的文本也走同一套解析，这张表常备
+        initPinyinTable();
+        if (sharjeckHandlesVoice()) {
+            // 语音键整个交给夏杰：本地离线引擎（整句模型 + 关键词引擎）一个都不起，
+            // 屏幕上也不再弹「正在准备语音引擎…」
+            android.util.Log.i("VOICEHOLD", "语音键由夏杰接管，本机离线引擎不加载");
+            setAsrState("已交给夏杰");
+        } else if (asrKeyword) {
+            android.util.Log.i("VOICEHOLD", "关键词模式：用 KWS 词表撞台名，不加载整句模型");
+            initOfflineAsr();
+        } else {
+            SenseAsr.warmup(this);
+            initOfflineAsr();
+        }
         buildDigitOverlay();
 
         // 调试入口：--ez menu true 启动就直接把右侧设置面板拉出来
@@ -543,6 +1288,20 @@ public class MainActivity extends AppCompatActivity implements MenuOverlay.Host 
                         openSettingsPanel();
                     }
                 }, 1500);
+            }
+        } catch (Throwable ignored) {
+        }
+        // 调试：--ez list true 直接把左侧频道列表拉出来（它平时 8 秒自动收起，不好截）
+        try {
+            if (getIntent() != null && getIntent().getBooleanExtra("list", false)) {
+                ui.postDelayed(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (sidebar != null) {
+                            showSidebar();
+                        }
+                    }
+                }, 1200);
             }
         } catch (Throwable ignored) {
         }
@@ -587,9 +1346,30 @@ public class MainActivity extends AppCompatActivity implements MenuOverlay.Host 
             });
         }
 
+        // 分片偶发失败是 IPTV 的日常：让播放器自己多试几次，
+        // 别一个分片没下来就整条流报错、闪一下黑屏
+        androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy retryPolicy =
+                new androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy(6) {
+                    @Override
+                    public long getRetryDelayMsFor(
+                            androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy.LoadErrorInfo info) {
+                        // 1s、2s、3s… 最多 5 秒，源站抽风时也能等到它缓过来
+                        return Math.min(1000L * info.errorCount, 5000L);
+                    }
+                };
+        DefaultMediaSourceFactory msf = new DefaultMediaSourceFactory(dsFactory);
+        msf.setLoadErrorHandlingPolicy(retryPolicy);
+
         ExoPlayer p = new ExoPlayer.Builder(this)
                 .setRenderersFactory(rf)
-                .setMediaSourceFactory(new DefaultMediaSourceFactory(dsFactory))
+                .setMediaSourceFactory(msf)
+                // 直播被网络拖慢后自动轻微追速，别一直落在后面等着重新缓冲
+                .setLivePlaybackSpeedControl(
+                        new androidx.media3.exoplayer.DefaultLivePlaybackSpeedControl.Builder()
+                                .setFallbackMinPlaybackSpeed(0.97f)
+                                .setFallbackMaxPlaybackSpeed(1.05f)
+                                .setMinPossibleLiveOffsetSmoothingFactor(0.5f)
+                                .build())
                 .build();
         p.addListener(new Player.Listener() {
             @Override
@@ -605,8 +1385,10 @@ public class MainActivity extends AppCompatActivity implements MenuOverlay.Host 
             @Override
             public void onRenderedFirstFrame() {
                 firstFrameShown = true;
+                hideHintSticky();   // 出画面了，"连接中"收掉
                 ui.removeCallbacks(srcTimeoutTask);
                 rememberCurrentLine();
+                endSilentRetry();
             }
         });
         return p;
@@ -666,17 +1448,49 @@ public class MainActivity extends AppCompatActivity implements MenuOverlay.Host 
         showListOnStart = sp.getBoolean("showListOnStartV2", false);
         showInfo = sp.getBoolean("showInfoV2", false);
         rememberLast = sp.getBoolean("rememberLast", true);
-        mergeAllLines = sp.getBoolean("mergeAllLines", true);
+        autoMic = sp.getBoolean("autoMic", true);
+        voiceCmd = sp.getBoolean("voiceCmd", true);
+        voiceBySharjeck = sp.getBoolean("voiceBySharjeck", true);
+        voiceBridge = sp.getBoolean("voiceBridge", true);
+        asrHighAcc = sp.getBoolean("asrHighAcc", true);
+        asrKeyword = sp.getBoolean("asrKeyword", true);
+        // 夏杰模式下本地那套（整句模型 + 关键词引擎）全部让路：
+        // 老版本留下的 asrKeyword=true 会把本地引擎拉起来，界面上挂「正在准备语音引擎…」
+        if (voiceCmd && voiceBySharjeck) {
+            asrKeyword = false;
+            asrHighAcc = false;
+            autoMic = false;   // 夏杰用遥控器蓝牙麦，本机麦路由不用开
+        }
+        webOfficial = sp.getBoolean("webOfficial", true);
+        SenseAsr.highAccuracy = asrHighAcc;
+        MicRoute.setEnabled(autoMic);
+                mergeAllLines = sp.getBoolean("mergeAllLines", true);
+        smartPick = sp.getBoolean("smartPick", false);
+        borrowGroup = sp.getBoolean("borrowGroup", false);
+        borrowSrc = sp.getBoolean("borrowSrc", false);
         windowMode = sp.getBoolean("windowMode", false);
         showClock = sp.getBoolean("showClock", false);
         listEpg = sp.getBoolean("listEpg", false);
         osdEpg = sp.getBoolean("osdEpg", true);
         reverseStep = sp.getBoolean("reverseStep", false);
         crossGroup = sp.getBoolean("crossGroup", false);
+        // 调试：--ei cross 1 / 0 开关「跨选分类」
+        if (getIntent() != null && getIntent().hasExtra("cross")) {
+            crossGroup = getIntent().getIntExtra("cross", 0) == 1;
+            sp.edit().putBoolean("crossGroup", crossGroup).apply();
+            android.util.Log.i("PLAY", "调试：跨选分类=" + crossGroup);
+        }
         rememberLine = sp.getBoolean("rememberLine", false);
+        webSlotMem = sp.getBoolean("webSlotMem", true);
+        // 调试：--ei remember 1 打开「记忆多源」（含官网页记忆），--ei remember 0 关掉
+        if (getIntent() != null && getIntent().hasExtra("remember")) {
+            rememberLine = getIntent().getIntExtra("remember", 0) == 1;
+            sp.edit().putBoolean("rememberLine", rememberLine).apply();
+            android.util.Log.i("PLAY", "调试：记忆多源=" + rememberLine);
+        }
         // 音量统一交给系统媒体流；播放器本身固定满档，避免两层衰减让声音偏小
         volume = 1f;
-        debugInput = sp.getBoolean("debugInput", false);
+        debugInput = false;      // 输入诊断入口已从菜单移除
         timeshift = sp.getBoolean("timeshift", false);
         android.util.Log.i("TS", "读到 timeshift=" + timeshift);
         hiddenGroups.clear();
@@ -706,7 +1520,24 @@ public class MainActivity extends AppCompatActivity implements MenuOverlay.Host 
                 applyClock();
             }
         });
+        // 调试：--ei opensettings 1 直接跳到设置页（设置页没导出，shell 起不来）
+        try {
+            if (getIntent() != null && getIntent().getIntExtra("opensettings", 0) == 1
+                    && !openedSettingsDebug) {
+                openedSettingsDebug = true;
+                ui.postDelayed(new Runnable() {
+                    @Override
+                    public void run() {
+                        startActivity(new android.content.Intent(MainActivity.this,
+                                SettingsActivity.class));
+                    }
+                }, 500);
+            }
+        } catch (Throwable ignored) {
+        }
     }
+
+    private boolean openedSettingsDebug = false;
 
     private void saveSettings() {
         StringBuilder sb = new StringBuilder();
@@ -730,23 +1561,37 @@ public class MainActivity extends AppCompatActivity implements MenuOverlay.Host 
                 .putBoolean("reverseStep", reverseStep)
                 .putBoolean("crossGroup", crossGroup)
                 .putBoolean("rememberLine", rememberLine)
+                .putBoolean("smartPick", smartPick)
+                .putBoolean("borrowGroup", borrowGroup)
+                .putBoolean("borrowSrc", borrowSrc)
                 .putBoolean("timeshift", timeshift)
                 .putBoolean("showInfoV2", showInfo)
                 .putBoolean("rememberLast", rememberLast)
+                .putBoolean("autoMic", autoMic)
+                .putBoolean("voiceCmd", voiceCmd)
+                .putBoolean("voiceBySharjeck", voiceBySharjeck)
+                .putBoolean("voiceBridge", voiceBridge)
+                .putBoolean("asrHighAcc", asrHighAcc)
+                .putBoolean("asrKeyword", asrKeyword)
+                .putBoolean("webOfficial", webOfficial)
                 .putFloat("volume", volume)
                 .putString("hiddenGroups", sb.toString())
                 .apply();
     }
 
-    private void initOfflineAsr() {
-        asr = new OfflineAsr(this);
-        // 拼音表 2 万条，后台读，别卡启动
+    /** 拼音表 2 万条，后台读，别卡启动；跟用哪套识别无关 */
+    private void initPinyinTable() {
         new Thread(new Runnable() {
             @Override
             public void run() {
                 VoiceCommand.initPinyin(getApplicationContext());
             }
         }).start();
+    }
+
+    private void initOfflineAsr() {
+        asr = new OfflineAsr(this);
+        initPinyinTable();
         ui.postDelayed(new Runnable() {
             @Override
             public void run() {
@@ -781,6 +1626,7 @@ public class MainActivity extends AppCompatActivity implements MenuOverlay.Host 
                     public void onText(String text) {
                         lastHeard = "";
                         voiceDone = true;
+                        voiceEntryActive = false;
                         duckForVoice(false);
                         ui.removeCallbacks(unduckTask);
                         // 认出结果就立刻把「请说频道名…」那行收掉，别在切台后还挂在画面上
@@ -793,6 +1639,7 @@ public class MainActivity extends AppCompatActivity implements MenuOverlay.Host 
                     public void onNoSpeech() {
                         lastHeard = "";
                         voiceDone = true;
+                        voiceEntryActive = false;
                         duckForVoice(false);
                         ui.removeCallbacks(unduckTask);
                         voiceHint.setVisibility(View.GONE);
@@ -812,7 +1659,7 @@ public class MainActivity extends AppCompatActivity implements MenuOverlay.Host 
                             sb.append(i < level ? '█' : '─');
                         }
                         if (level == 0) {
-                            sb.append("  麦克风没声音：查模拟器麦克风设置");
+                            sb.append("  麦克风没声音：查麦克风设置");
                         }
                         voiceHint.setText(sb.toString());
                         voiceHint.setVisibility(View.VISIBLE);
@@ -930,9 +1777,198 @@ public class MainActivity extends AppCompatActivity implements MenuOverlay.Host 
         }
     };
 
-    /** 从设置页回来后重新读取源并加载 */
-    private void reloadFromPref() {
+    /** 手机扫码改源保存后，从后台线程喊一声：回到主线程重读配置、重载频道 */
+    static volatile MainActivity INSTANCE;
+
+    static void applyRemoteConfig() {
+        final MainActivity a = INSTANCE;
+        if (a == null) {
+            return;
+        }
+        a.runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    SharedPreferences sp = a.getSharedPreferences(PREF, MODE_PRIVATE);
+                    WebSource.loadMap(sp.getString("webmap", ""));
+                    a.reloadFromPref();
+                    a.refreshWebMap();
+                    a.showHint("已用手机改好源，正在重新加载…");
+                } catch (Throwable e) {
+                    android.util.Log.i("PLAY", "手机改源后重载失败：" + e);
+                }
+            }
+        });
+    }
+
+    /**
+     * 后台拉一次官网页地址表（webmapUrl 里填的地址；没填就试主源同目录的 webmap.txt）。
+     * 拿到就给 WebSource 用并存进 prefs，下次开机不用再拉。
+     */
+    void refreshWebMap() {
         SharedPreferences sp = getSharedPreferences(PREF, MODE_PRIVATE);
+        String url = sp.getString("webmapUrl", "");
+        if (url == null) url = "";
+        url = url.trim();
+        if (url.isEmpty()) {
+            String src = sp.getString("src", DEFAULT_SRC);
+            try {
+                java.net.URL u = new java.net.URL(src);
+                url = u.getProtocol() + "://" + u.getHost() + (u.getPort() > 0 ? ":" + u.getPort() : "")
+                        + "/webmap.txt";
+            } catch (Throwable e) {
+                return;
+            }
+        }
+        // 支持用 | 写多个地址，按顺序试，第一个成功就用（内网/外网/镜像都能兜住）
+        final String[] cands = url.replace('｜', '|').split("\\|");
+        final String u2 = url;
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                int idx = 0;
+                for (String raw : cands) {
+                    String one = raw.trim();
+                    if (one.isEmpty()) continue;
+                    idx++;
+                    if (!one.startsWith("/") && !one.startsWith("file://")) one = normalizeWebMapUrl(one);
+                    String text = null;
+                    java.net.HttpURLConnection conn = null;
+                    try {
+                        // 也支持盒子本地文件：填 /sdcard/xxx/webmap.txt 或 file:///sdcard/…
+                        String p = one.startsWith("file://") ? one.substring(7) : one;
+                        if (p.startsWith("/")) {
+                            java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream();
+                            java.io.InputStream in = new java.io.FileInputStream(p);
+                            byte[] fbuf = new byte[4096];
+                            int fn;
+                            while ((fn = in.read(fbuf)) > 0 && bo.size() < 256 * 1024) {
+                                bo.write(fbuf, 0, fn);
+                            }
+                            in.close();
+                            text = new String(bo.toByteArray(), "UTF-8");
+                            android.util.Log.i("PLAY", "官网页表：读本地文件 " + p);
+                        } else {
+                            conn = (java.net.HttpURLConnection) new java.net.URL(one).openConnection();
+                            conn.setConnectTimeout(4000);
+                            conn.setReadTimeout(6000);
+                            conn.setRequestProperty("User-Agent", "IptvPlayer/1.0");
+                            if (conn.getResponseCode() != 200) {
+                                android.util.Log.i("PLAY", "官网页表：第 " + idx + " 个地址失败 HTTP "
+                                        + conn.getResponseCode() + " " + one);
+                                conn.disconnect();
+                                continue;
+                            }
+                            java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream();
+                            java.io.InputStream in = conn.getInputStream();
+                            byte[] buf = new byte[4096];
+                            int n;
+                            while ((n = in.read(buf)) > 0 && bo.size() < 256 * 1024) {
+                                bo.write(buf, 0, n);
+                            }
+                            in.close();
+                            text = new String(bo.toByteArray(), "UTF-8");
+                        }
+                    } catch (Throwable e) {
+                        android.util.Log.i("PLAY", "官网页表：第 " + idx + " 个地址失败 " + e + " " + one);
+                        if (conn != null) conn.disconnect();
+                        continue;
+                    } finally {
+                        if (conn != null) conn.disconnect();
+                    }
+                    if (text == null || text.trim().isEmpty()) {
+                        android.util.Log.i("PLAY", "官网页表：第 " + idx + " 个地址是空的 " + one);
+                        continue;
+                    }
+                    SharedPreferences s2 = getSharedPreferences(PREF, MODE_PRIVATE);
+                    if (!text.equals(s2.getString("webmap", ""))) {
+                        s2.edit().putString("webmap", text).apply();
+                        android.util.Log.i("PLAY", "官网页表：已更新（" + text.length() + " 字符）来源 " + one);
+                    } else {
+                        android.util.Log.i("PLAY", "官网页表：内容没变（" + text.length() + " 字符）来源 " + one);
+                    }
+                    WebSource.loadMap(text);
+                    return;
+                }
+                android.util.Log.i("PLAY", "官网页表：全部地址都没取到（" + u2 + "），沿用上次那份");
+            }
+        }, "webmap").start();
+    }
+
+    /** 设置页改完映射表地址后，从那边喊一声：立刻拉一次并打印结果 */
+    static void syncWebMapFromSettings() {
+        final MainActivity a = INSTANCE;
+        if (a == null) {
+            return;
+        }
+        a.runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    a.reloadWebMapFromPref();
+                    a.refreshWebMap();
+                } catch (Throwable e) {
+                    android.util.Log.i("PLAY", "设置页同步映射表失败：" + e);
+                }
+            }
+        });
+    }
+
+    /**
+     * 把随手填的地址补成能用的完整地址：
+     *  192.168.6.7             → http://192.168.6.7/webmap.txt
+     *  192.168.6.7/            → http://192.168.6.7/webmap.txt
+     *  192.168.6.7/tv          → http://192.168.6.7/tv/webmap.txt
+     *  192.168.6.7/tv/gw.txt   → http://192.168.6.7/tv/gw.txt
+     *  /sdcard/xxx.txt 或 file:///… → 原样（读本地文件）
+     */
+    static String normalizeWebMapUrl(String raw) {
+        String u = raw == null ? "" : raw.trim();
+        if (u.isEmpty()) return u;
+        if (u.startsWith("/") || u.startsWith("file://")) return u;   // 本地文件
+        if (!u.contains("://")) u = "http://" + u;
+        // 只有主机、或者给的是目录时，补上默认文件名
+        int schemeEnd = u.indexOf("://") + 3;
+        String tail = u.substring(schemeEnd);
+        int slash = tail.indexOf('/');
+        if (slash < 0) {
+            u = u + "/webmap.txt";
+        } else {
+            String last = tail.substring(tail.lastIndexOf('/') + 1);
+            if (last.isEmpty()) {
+                u = u + "webmap.txt";
+            } else if (!last.contains(".")) {
+                u = u + "/webmap.txt";
+            }
+        }
+        return u;
+    }
+
+    /**
+     * 多个地址（用 | 隔开）逐个补全，顺序不变。
+     *   /sdcard/x.txt|192.168.2.1:8082|https://x/y.txt
+     *   → /sdcard/x.txt|http://192.168.2.1:8082/webmap.txt|https://x/y.txt
+     */
+    static String normalizeMulti(String raw) {
+        String s = raw == null ? "" : raw.trim();
+        if (s.isEmpty()) return "";
+        if (!s.contains("|") && !s.contains("｜")) return normalizeWebMapUrl(s);
+        StringBuilder sb = new StringBuilder();
+        for (String one : s.replace('｜', '|').split("\\|")) {
+            String t = one.trim();
+            if (t.isEmpty()) continue;
+            if (sb.length() > 0) sb.append('|');
+            sb.append(normalizeWebMapUrl(t));
+        }
+        return sb.toString();
+    }
+
+    /** 重读本地已存的映射表（设置页改过内容后不留旧表） */
+    void reloadWebMapFromPref() {
+        WebSource.loadMap(getSharedPreferences(PREF, MODE_PRIVATE).getString("webmap", ""));
+    }
+
+    /** 从设置页回来后重新读取源并加载 */    private void reloadFromPref() {        SharedPreferences sp = getSharedPreferences(PREF, MODE_PRIVATE);
         String m = sp.getString("src", DEFAULT_SRC);
         String b = sp.getString("srcBak", DEFAULT_BAK);
         if (m == null || m.trim().isEmpty()) {
@@ -944,6 +1980,17 @@ public class MainActivity extends AppCompatActivity implements MenuOverlay.Host 
         usingBackup = false;
         retryCount = 0;
         loadPlaylist(srcMain, srcBak, false);
+    }
+
+    /** 版本名（26.6 这种），读的是安装包自身的 versionName */
+    String appVersion() {
+        try {
+            android.content.pm.PackageInfo pi = getPackageManager()
+                    .getPackageInfo(getPackageName(), 0);
+            return pi.versionName == null ? "" : pi.versionName;
+        } catch (Throwable e) {
+            return "";
+        }
     }
 
     private void requestMicIfNeeded() {
@@ -961,7 +2008,8 @@ public class MainActivity extends AppCompatActivity implements MenuOverlay.Host 
         assistRx = new BroadcastReceiver() {
             @Override
             public void onReceive(Context context, Intent intent) {
-                startVoice();
+                // 系统语音助手按键走这里，同样先借夏杰转文字
+                startVoiceEntry();
             }
         };
         IntentFilter f = new IntentFilter();
@@ -1008,7 +2056,43 @@ public class MainActivity extends AppCompatActivity implements MenuOverlay.Host 
                 boolean usedBak2 = false;
                 String why = null;
 
-                if (!forceBackup && main != null && !main.isEmpty()) {
+                // 多订阅源合并：设置里填了「订阅列表」时，逐条拉取后拼成一张总表。
+                // 拼完不改频道名，同名台在 all 里自然形成多条线路，
+                // 列表只显示一行（filterChannels 去重），播放时左右键切线路。
+                final java.util.List<String> multiUrls = forceBackup
+                        ? java.util.Collections.<String>emptyList()
+                        : splitUrls(getSharedPreferences(PREF, MODE_PRIVATE).getString("sources", ""));
+                if (multiUrls.size() > 1) {
+                    ui.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            status.setText("正在合并 " + multiUrls.size() + " 个订阅源…");
+                        }
+                    });
+                    List<Channel> merged = new ArrayList<>();
+                    int okCount = 0;
+                    for (String u : multiUrls) {
+                        if (u == null || u.trim().isEmpty()) {
+                            continue;
+                        }
+                        try {
+                            List<Channel> part = parseAndNormalize(u.trim());
+                            if (part != null && !part.isEmpty()) {
+                                merged.addAll(part);
+                                okCount++;
+                            }
+                        } catch (Throwable ignored) {
+                            // 单个源挂了不影响其它源，最后按成功数量判断
+                        }
+                    }
+                    if (okCount > 0) {
+                        list = merged;
+                    } else {
+                        why = "订阅列表里的地址都取不到内容";
+                    }
+                }
+
+                if (list == null && !forceBackup && main != null && !main.isEmpty()) {
                     try {
                         list = parseAndNormalize(main);
                     } catch (Exception e) {
@@ -1173,18 +2257,37 @@ public class MainActivity extends AppCompatActivity implements MenuOverlay.Host 
                             target = findByName(fl, pendingName);
                             pendingName = null;
                         }
+                        // 调试：--es group 卫视 先切到这一分组再播，验证「跨选分类」
+                        if (debugGroup != null && !debugGroup.isEmpty()) {
+                            currentGroup = FAV.equals(debugGroup) ? null : debugGroup;
+                            refreshList();
+                            android.util.Log.i("PLAY", "调试分组 → " + currentGroup
+                                    + "（" + adapter.getData().size() + " 台）");
+                        }
                         if (target == null && current != null) {
-                            target = findByName(fl, current.name);
+                            target = findByGroupName(fl, current.group, current.name);
                         }
                         if (target == null && rememberLast) {
                             String last = getSharedPreferences(PREF, MODE_PRIVATE)
                                     .getString("lastChannel", "");
                             if (!last.isEmpty()) {
+                                // 只按台名找回，且同名多份时取线路最多的那份：
+                                // 和「全部」视图里显示的那一行保持一致，
+                                // 不会一启动就粘在只有一条死中继的那份上
                                 target = findByName(fl, last);
                             }
                         }
                         if (target == null) {
                             target = fl.get(0);
+                        }
+                        // 开机后侧栏默认停在「收藏」（通常还是空的），看着就像没频道。
+                        // 这里改成跟着马上要播的台走它所在的分组，比如上次看湖南卫视就停在「卫视」
+                        if (target != null && target.group != null && !FAV.equals(target.group)
+                                && (debugGroup == null || debugGroup.isEmpty())) {
+                            currentGroup = target.group;
+                            refreshList();
+                            android.util.Log.i("PLAY", "开机分组跟随播放台：" + target.name
+                                    + " → " + currentGroup);
                         }
                         play(target, true);
                     }
@@ -1202,6 +2305,33 @@ public class MainActivity extends AppCompatActivity implements MenuOverlay.Host 
             }
         }
         return list;
+    }
+
+    /**
+     * 把「订阅列表」的多行文本拆成地址数组。
+     * 空行、# 开头的注释行、不是 http(s) 的行一律跳过，重复地址只留一条。
+     */
+    private java.util.List<String> splitUrls(String raw) {
+        java.util.List<String> out = new java.util.ArrayList<>();
+        if (raw == null || raw.trim().isEmpty()) {
+            return out;
+        }
+        for (String line : raw.split("\\r?\\n")) {
+            String s = line == null ? "" : line.trim();
+            if (s.isEmpty() || s.startsWith("#")) {
+                continue;
+            }
+            String low = s.toLowerCase();
+            boolean netUrl = low.startsWith("http://") || low.startsWith("https://");
+            boolean local = low.startsWith("file://") || low.startsWith("/");
+            if (!netUrl && !local) {
+                continue;
+            }
+            if (!out.contains(s)) {
+                out.add(s);
+            }
+        }
+        return out;
     }
 
     /**
@@ -1227,19 +2357,130 @@ public class MainActivity extends AppCompatActivity implements MenuOverlay.Host 
         return u;
     }
 
-    private Channel findByName(List<Channel> list, String name) {
+    /** 按「分组 + 台名」认人，分组为空时退化成按名字找 */
+    private Channel findByGroupName(List<Channel> list, String group, String name) {
         if (name == null) {
             return null;
         }
         for (Channel c : list) {
-            if (c.name.equals(name)) {
+            if (!c.name.equals(name)) {
+                continue;
+            }
+            if (group == null || group.isEmpty()) {
+                return null;
+            }
+            if (group.equals(c.group)) {
                 return c;
             }
         }
         return null;
     }
 
+    private Channel findByName(List<Channel> list, String name) {
+        Channel exact = findByNameExact(list, name);
+        if (exact != null) {
+            return exact;
+        }
+        // 语音给的名字往往不全：「CCTV1」对「CCTV1综合」、「中央五台」对「CCTV5体育」，
+        // 精确相等匹配不上，这里再走一遍归一化的模糊匹配
+        return findByNameFuzzy(list, name);
+    }
+
+    /** 语音/口语频道名归一化：统一小写、去符号、中央台→CCTV、一套→1、去画质后缀 */
+    private static String voiceKey(String s) {
+        if (s == null) {
+            return "";
+        }
+        String t = s.toLowerCase().trim();
+        t = t.replaceAll("[\\s\\-_·—()（）\\[\\]【】]", "");
+        // 语音识别常见的同音误听，先纠正再匹配
+        t = t.replace("舞台", "五台").replace("五太", "五台").replace("无台", "五台")
+                .replace("体育台", "体育").replace("教育台", "教育");
+        t = t.replace("中央电视台", "").replace("中央", "").replace("央视", "");
+        // 中文数字的「套/台」→ 阿拉伯数字，从大到小替换，
+        // 免得「十一套」被「一套」先吃掉
+        String[] d = {"零", "一", "二", "三", "四", "五", "六", "七", "八", "九"};
+        for (int i = 17; i >= 1; i--) {
+            String zh = i <= 10 ? (i == 10 ? "十" : d[i]) : ("十" + d[i - 10]);
+            t = t.replace(zh + "套", String.valueOf(i)).replace(zh + "台", String.valueOf(i));
+        }
+        if (t.equals("台") || t.equals("套")) {
+            t = "1";
+        }
+        if (t.matches("^\\d+$")) {
+            t = "cctv" + t;
+        }
+        t = t.replace("高清", "").replace("标清", "").replace("超清", "")
+                .replace("蓝光", "").replace("4k", "").replace("hd", "");
+        return t;
+    }
+
+    private Channel findByNameFuzzy(List<Channel> list, String name) {
+        String q = voiceKey(name);
+        if (q.isEmpty()) {
+            return null;
+        }
+        Channel hit = null;
+        int bestScore = 0;
+        for (Channel c : list) {
+            String n = voiceKey(c.name);
+            if (n.isEmpty()) {
+                continue;
+            }
+            int score = 0;
+            if (n.equals(q)) {
+                score = 100;
+            } else if (n.startsWith(q)) {
+                score = 80 - Math.min(20, n.length() - q.length());
+            } else if (n.contains(q)) {
+                score = 60 - Math.min(20, n.length() - q.length());
+            } else if (q.contains(n) && n.length() >= 2) {
+                score = 40 - Math.min(20, q.length() - n.length());
+            }
+            if (score > bestScore) {
+                bestScore = score;
+                hit = c;
+            }
+        }
+        return hit;
+    }
+
+    private Channel findByNameExact(List<Channel> list, String name) {
+        if (name == null) {
+            return null;
+        }
+        // 同名台在不同分组里各有一条时，选同组里地址最多的那份：
+        // 一般就是源里给得最全、真正能播的那份
+        Channel best = null;
+        int bestN = -1;
+        for (Channel c : list) {
+            if (!c.name.equals(name)) {
+                continue;
+            }
+            int n = 0;
+            for (Channel o : list) {
+                if (o.name.equals(name)
+                        && (o.group == null ? c.group == null : o.group.equals(c.group))) {
+                    n++;
+                }
+            }
+            if (n > bestN) {
+                best = c;
+                bestN = n;
+            }
+        }
+        return best;
+    }
+
     private String httpGet(String urlStr) throws Exception {
+        String u = urlStr == null ? "" : urlStr.trim();
+        // 盒子/模拟器本地文件：/sdcard/xxx.txt、file:///sdcard/…，或者直接写文件名（去 App 自己的目录里找）
+        if (u.startsWith("file://")) {
+            u = u.substring(7);
+        }
+        if (u.startsWith("/")) {
+            return readLocalText(new java.io.File(u));
+        }
         HttpURLConnection conn = (HttpURLConnection) new URL(urlStr).openConnection();
         conn.setConnectTimeout(10000);
         conn.setReadTimeout(20000);
@@ -1256,6 +2497,55 @@ public class MainActivity extends AppCompatActivity implements MenuOverlay.Host 
             conn.disconnect();
         }
         return sb.toString();
+    }
+
+    /**
+     * 读本机的频道 txt。文件不存在时再到 App 自己的目录（Android/data/包名/files）里按名字找一遍，
+     * 这样把 txt 拷到 App 文件夹里、源地址只写文件名也能用。
+     * 编码先按 UTF-8 解，解出一堆乱码（问号/替换符）再按 GBK 解一次，老盒子上的 txt 多半是 GBK。
+     */
+    private String readLocalText(java.io.File f) throws Exception {
+        if (f == null || !f.exists() || f.isDirectory()) {
+            java.io.File dir = getExternalFilesDir(null);
+            if (f != null && dir != null) {
+                java.io.File alt = new java.io.File(dir, f.getName());
+                if (alt.exists()) {
+                    f = alt;
+                }
+            }
+        }
+        if (f == null || !f.exists() || f.isDirectory()) {
+            throw new java.io.FileNotFoundException("本地文件不存在：" + (f == null ? "" : f.getAbsolutePath()));
+        }
+        byte[] buf = new byte[(int) f.length()];
+        try (java.io.FileInputStream in = new java.io.FileInputStream(f)) {
+            int off = 0;
+            while (off < buf.length) {
+                int n = in.read(buf, off, buf.length - off);
+                if (n < 0) {
+                    break;
+                }
+                off += n;
+            }
+        }
+        String s = new String(buf, "UTF-8");
+        int bad = 0;
+        for (int i = 0; i < s.length(); i++) {
+            if (s.charAt(i) == '\uFFFD') {
+                bad++;
+            }
+        }
+        if (bad > 0) {
+            try {
+                String gbk = new String(buf, "GBK");
+                if (gbk.indexOf('\uFFFD') < 0) {
+                    s = gbk;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        android.util.Log.i("PLAY", "读本地频道文件 " + f.getAbsolutePath() + "（" + buf.length + " 字节）");
+        return s;
     }
 
     private void filter(String q) {
@@ -1286,15 +2576,58 @@ public class MainActivity extends AppCompatActivity implements MenuOverlay.Host 
         // 每次播放开一个新序号：迟到的重连/换引擎回调靠它判断自己是否过期
         final int seq = ++playSeq;
         firstFrameShown = false;    // 新线路重新等首帧
+        lastWebStallAt = 0;         // 新的一次播放，卡住判定的冷却重新算
+        ui.removeCallbacks(webPollTask);
+        if (srcTag != null) {
+            ui.removeCallbacks(hideSrcTagTask);
+            srcTag.animate().cancel();
+            srcTag.setVisibility(View.GONE);   // 换线路/换台期间先收掉，避免显示上一条的残留
+        }
         tsPaused = false;           // 换台/换线路都是重新播，别把时移暂停状态带过去
         if (!silent) {
             // 用户主动切台才算全新开始；自动重连不能清重试计数，
             // 否则「失败 → 重连 → 计数归零 → 再失败 → 再重连」会死循环
             retryCount = 0;
-            autoDowngraded = false;
+            autoLevel = 0;
+            webToSmart = false;        // 换了台，网页档再从头试一次
+            // 连官网直播页的失败记录也清掉：用户切走再切回来，要重新走「网页 → 智能」整套
+            webPageFailed = false;
+            webPageFailedFor = null;
+            cooldownRetry = 0;      // 用户主动换台，冷却重试次数重新算
+            useOfficial = true;     // 换台从头开始：有官网直播页就先播它
         }
         // 同名频道算同一个台的不同源，切源时不要把地址列表洗掉
         boolean sameChannel = current != null && current.name.equals(ch.name);
+        // 换到新台：源列表第 0 条（官网直播页）重新排在最前面。
+        // 放在这里而不是上面的 !silent 块里，是因为开机自动播上一台、语音换台
+        // 这些路径都是 silent=true，漏掉就会出现「明明有官网页却直接上 m3u」
+        if (!sameChannel) {
+            webAltUsed = false;   // 换了台，官网页又可以从首选那套试起
+            webPageSlot = 0;
+            // 记住这个台上次能播的是哪一套官网页（0 央视频 / 1 央视网）：
+            // 下次换回同台直接开那一套，不用再对着放不出来的那套干等十几秒
+            if (webSlotMem && ch.name != null) {
+                int want = getSharedPreferences(PREF, MODE_PRIVATE)
+                        .getInt("webslot_" + ch.name, 0);
+                int pages = pageCount(ch.name);
+                if (want > 0 && want < pages) {
+                    webPageSlot = want;
+                    webAltUsed = true;
+                    android.util.Log.i("PLAY", "官网页这套上次能播（" + (want + 1) + "/"
+                            + pages + "），这次直接用");
+                }
+            }
+            // 这台官网页刚失败过（有的台官网在盒子上就是放不出来，比如甘肃、宁夏那批，
+            // 有的只是这一次超时）：失败后 10 分钟内先不抢着上，直接从源里的线路开始；
+            // 过了冷静期就自动再试一次，不用等重启、也不用人工清。官网页仍然留在列表第 0 条，
+            // 手动按左键随时能立刻再试。
+            boolean cooling = webFailCooling(ch.name);
+            useOfficial = !cooling;
+            if (cooling) {
+                android.util.Log.i("PLAY", "官网页这台 " + webFailMinutes(ch.name) + " 分钟前失败过，"
+                        + "冷静期内直接走线路 " + (srcIndex + 1));
+            }
+        }
         if (sameChannel && srcList.indexOf(ch) >= 0) {
             srcIndex = srcList.indexOf(ch);
         } else {
@@ -1319,10 +2652,24 @@ public class MainActivity extends AppCompatActivity implements MenuOverlay.Host 
                     }
                 }
             }
+            // 记着的线路是 relay（路由器中继自己去官方拉，上游一限流就只剩一段文字），
+            // 而这个台已经有直连 CDN 线路时，直接走直连：relay 留作兜底。
+            // 只在「自动挑线」打开时这么做，否则严格按源里写的走
+            if (smartPick && ch.url != null && ch.url.contains("/relay/")) {
+                for (int i = 0; i < srcList.size(); i++) {
+                    String u = srcList.get(i).url == null ? "" : srcList.get(i).url;
+                    if (!u.contains("/relay/") && !u.contains("/proxy/")
+                            && !isGuessedOnly(u) && u.startsWith("http")) {
+                        srcIndex = i;
+                        ch = srcList.get(i);
+                        break;
+                    }
+                }
+            }
             // 有 proxy 线路就先走 proxy：relay 遇到上游限流只会甩一段文字回来。
             // 这一步必须真的换掉 ch，否则排序只是显示顺序变了，播放的还是原来那条。
             // 但如果这个台记着上次能播的线路，就别再从第 1 条重新试一遍
-            if (!remembered && srcList.size() > 1 && srcList.get(0).url != null
+            if (smartPick && !remembered && srcList.size() > 1 && srcList.get(0).url != null
                     && srcList.get(0).url.contains("/proxy/")
                     && !isGuessedOnly(srcList.get(0).url)) {
                 srcIndex = 0;
@@ -1341,24 +2688,83 @@ public class MainActivity extends AppCompatActivity implements MenuOverlay.Host 
         nowPlaying.setText(ch.name);
         adapter.setPlaying(ch);
         getSharedPreferences(PREF, MODE_PRIVATE).edit()
-                .putString("lastChannel", ch.name).apply();
+                .putString("lastChannel", ch.name)
+                .putString("lastGroup", ch.group == null ? "" : ch.group).apply();
 
-        if (engine == 1 || autoDowngraded) {
+        // 源列表按「官网页 + m3u 线路」统一编号看待：
+        //   第 0 条 = 官网直播页（这个台有的话），第 1..N 条 = 源里的 m3u 地址。
+        // useOfficial 就是"现在轮到第 0 条"。官网失败/超时/手动切都会把它关掉，
+        // 关掉之后就走下面按档位的 m3u 解码。
+        String page = (useOfficial && webOfficial && !webPageFailed
+                && webViewUsable && ch.name != null) ? pickPage(ch.name) : null;
+        if (page == null) {
+            useOfficial = false;   // 这个台没有官网页，源列表里就只剩 m3u
+        }
+        android.util.Log.i("PLAY", "源列表：官网=" + (useOfficial ? "当前 " + (webPageSlot + 1)
+                + "/" + pageCount(ch.name) : "否")
+                + (page != null ? " 页面=" + page : "")
+                + " m3u=" + srcIndex + "/" + srcList.size()
+                + " silent=" + silent);
+        // 网页档只认「有官网直播页」的台。卫视、地方台这种只有 m3u 的，
+        // 扔进 WebView 就是停在 Chromium 那个灰色大播放按钮上，白等八秒。
+        // 所以直接按智能那条链走（Exo → 系统 → IJK），这才是 m3u 该走的路
+        if (page == null && engine == 3 && !webToSmart) {
+            webToSmart = true;
+            autoLevel = 0;
+        }
+        // 网页档播不了：临时改走智能解码那条链（Exo → 系统 → IJK），
+        // 走的是和「智能」完全一样的逐级降级，只是不改用户选的档位
+        int eff = engine;
+        if (engine == 3 && webToSmart) {
+            eff = autoLevel >= 2 ? 2 : (autoLevel == 1 ? 1 : 0);
+        }
+        if (page != null || (webViewUsable && (autoLevel == 3 || eff == 3))) {
+            playWeb(ch, page);
+        } else if (autoLevel == 2 || eff == 2) {
+            playIjk(ch);
+        } else if (autoLevel == 1 || eff == 1) {
             playSystem(ch);
         } else {
             playerView.setVisibility(View.VISIBLE);
             if (sysView != null) {
                 sysView.setVisibility(View.GONE);
             }
+            if (ijkView != null) {
+                ijkView.setVisibility(View.GONE);
+            }
+            if (webView != null) {
+                webView.setVisibility(View.GONE);
+            }
             playExo(ch);
         }
 
         ui.removeCallbacks(srcTimeoutTask);
         if (timeoutSec > 0) {
-            ui.postDelayed(srcTimeoutTask, timeoutSec * 1000L);
+            // 官网直播页比 m3u 慢得多：页面要加载、播放器要初始化、还要拿 token。
+            // 「我的電視·一」在真机上也是等十几秒才出画面，之前卡 8 秒会把能播的台误杀，
+            // 现在给到 WEB_WAIT_SEC；页面里压根没有 video 的情况由脚本 8 秒快速判死，不会傻等
+            long wait;
+            if (page != null) {
+                // 第一次给足 45 秒；但这台刚失败过（还在 10 分钟冷静期里），就只给 12 秒，别每次都干等。
+                // 例外：用户自己按左右键切回来的，说明他就想看网页档，给满时间
+                wait = (webFailCooling(ch.name) && !webManualPick) ? 12 : WEB_WAIT_SEC;
+                android.util.Log.i("PLAY", "官网页本次等待 " + wait + "s（"
+                        + (webFailCooling(ch.name) ? "刚失败过，冷却中" : "正常")
+                        + (webManualPick ? "，手动切回" : "") + "）");
+                webManualPick = false;
+            } else {
+                wait = timeoutSec;
+            }
+            ui.postDelayed(srcTimeoutTask, wait * 1000L);
         }
         if (!silent) {
             showOsd(ch);
+            // 等待首帧期间挂一条提示，网页档和直播源分开说，
+            // 各引擎出画面时会自己收掉（hideHintSticky）
+            if (!firstFrameShown) {
+                boolean willWeb = (page != null || (webViewUsable && (autoLevel == 3 || eff == 3)));
+                showHintSticky(willWeb ? "网页连接中…（官网较慢，最多等 45 秒）" : "直播源连接中…");
+            }
         }
     }
 
@@ -1367,18 +2773,23 @@ public class MainActivity extends AppCompatActivity implements MenuOverlay.Host 
         if (osdBar == null || ch == null) {
             return;
         }
-        List<Channel> data = adapter.getData();
-        int idx = data == null ? -1 : data.indexOf(ch);
-        if (idx < 0 && data != null && ch.name != null) {
-            for (int i = 0; i < data.size(); i++) {
-                if (ch.name.equals(data.get(i).name)) {
-                    idx = i;
-                    break;
-                }
-            }
-        }
         if (osdNumber != null) {
-            osdNumber.setText(idx >= 0 ? String.valueOf(idx + 1) : "");
+            if (ch.no > 0) {
+                // 全局台号，和列表左侧、数字键用的是同一个号
+                osdNumber.setText(String.valueOf(ch.no));
+            } else {
+                List<Channel> data = adapter.getData();
+                int idx = data == null ? -1 : data.indexOf(ch);
+                if (idx < 0 && data != null && ch.name != null) {
+                    for (int i = 0; i < data.size(); i++) {
+                        if (ch.name.equals(data.get(i).name)) {
+                            idx = i;
+                            break;
+                        }
+                    }
+                }
+                osdNumber.setText(idx >= 0 ? String.valueOf(idx + 1) : "");
+            }
         }
         if (osdName != null) {
             osdName.setText(ch.name);
@@ -1464,6 +2875,11 @@ public class MainActivity extends AppCompatActivity implements MenuOverlay.Host 
      * 返回有没有加进来。
      */
     private boolean addProbeLines() {
+        // 猜出来的地址算是「智能兜底」：只在打开「自动挑线」时用。
+        // 默认关，源里写了几条就是几条，线路数不会因为猜而变多
+        if (!smartPick) {
+            return false;
+        }
         if (current == null || current.name == null) {
             return false;
         }
@@ -1507,19 +2923,8 @@ public class MainActivity extends AppCompatActivity implements MenuOverlay.Host 
             if (!mergeAllLines && !sameGroup(ch.group, c.group)) {
                 continue;
             }
-            boolean dup = false;
-            for (Channel s : srcList) {
-                if (s.url != null && s.url.equals(c.url)) {
-                    dup = true;
-                    break;
-                }
-            }
-            if (dup) {
-                continue;
-            }
-            if (c == ch || (c.url != null && c.url.equals(ch.url))) {
-                srcIndex = srcList.size();
-            }
+            // 不去重：清单里这个台写了几条就是几条（1/3、2/3、3/3），
+            // 哪怕两条 URL 一模一样也各占一位，跟其它播放器的条数对得上
             srcList.add(c);
         }
         if (srcList.isEmpty()) {
@@ -1529,7 +2934,7 @@ public class MainActivity extends AppCompatActivity implements MenuOverlay.Host 
         // 这些通常是别的分组/别的端口上的同名台，跟「合并同名台线路」是同一件事，
         // 所以跟着开关走：关掉就只用当前分组里写的那几条
         List<String> extra = extraLines.get(ch.name);
-        if (extra != null && mergeAllLines) {
+        if (extra != null && (mergeAllLines || borrowSrc)) {
             for (String u : extra) {
                 boolean dup2 = false;
                 for (Channel s : srcList) {
@@ -1543,29 +2948,93 @@ public class MainActivity extends AppCompatActivity implements MenuOverlay.Host 
                 }
             }
         }
-        // 真实代理线路比 relay 稳（relay 遇到上游限流会直接甩一段文字），排最前；
-        // 靠 ID 猜出来的 proxy 只是最后一根稻草，排最后
-        java.util.Collections.sort(srcList, new java.util.Comparator<Channel>() {
-            @Override
-            public int compare(Channel a, Channel b) {
-                return rank(a) - rank(b);
-            }
+        // 默认完全按清单里的顺序播（1/3、2/3、3/3 就是清单顺序）。
+        // 只有打开「自动挑线」才重排：代理线路最前，直连其次，中继(relay)最后
+        if (smartPick) {
+            java.util.Collections.sort(srcList, new java.util.Comparator<Channel>() {
+                @Override
+                public int compare(Channel a, Channel b) {
+                    return rank(a) - rank(b);
+                }
 
-            private int rank(Channel c) {
-                String u = c.url == null ? "" : c.url;
-                if (isGuessedOnly(u)) {
-                    return 3;
+                private int rank(Channel c) {
+                    String u = c.url == null ? "" : c.url;
+                    if (isGuessedOnly(u)) {
+                        return 3;
+                    }
+                    if (u.contains("/proxy/")) {
+                        return 0;
+                    }
+                    // relay 最不稳（上游一限流就甩一段文字回来），放到普通线路后面
+                    return u.contains("/relay/") ? 2 : 1;
                 }
-                if (u.contains("/proxy/")) {
-                    return 0;
-                }
-                // relay 最不稳（上游一限流就甩一段文字回来），放到普通线路后面
-                return u.contains("/relay/") ? 2 : 1;
-            }
-        });
+            });
+        }
+        // 定位「现在用的是第几条」：先按对象认（同一份清单里的引用），
+        // 认不回来（换源、刷新后重新解析）再按 URL 认，而且只认第一条，
+        // 免得清单里同一地址写了两行时，标记被顶到最后那一行去
         int pos = srcList.indexOf(ch);
+        if (pos < 0 && ch.url != null && !ch.url.isEmpty()) {
+            for (int k = 0; k < srcList.size(); k++) {
+                if (ch.url.equals(srcList.get(k).url)) {
+                    pos = k;
+                    break;
+                }
+            }
+        }
         if (pos >= 0) {
             srcIndex = pos;
+        }
+        // 关了「跨组合并同名台线路」时，别的分组里的同名台不并进线路列表，
+        // 但那边如果写着直连 CDN 地址就留作兜底：本组线路全挂了还能救回来。
+        // 列表显示和开关都不动，只是多一次兜底尝试
+        // （典型：湖南卫视「央视频」组只有一条 relay，「卫视」组有 3 条芒果直连）
+        if (!mergeAllLines && borrowGroup) {
+            List<String> pb = probeLines.get(ch.name);
+            if (pb == null) {
+                pb = new ArrayList<>();
+                probeLines.put(ch.name, pb);
+            }
+            for (Channel c : all) {
+                if (c.name == null || !c.name.equals(ch.name) || sameGroup(ch.group, c.group)) {
+                    continue;
+                }
+                String u = c.url == null ? "" : c.url;
+                if (!u.startsWith("http") || u.contains("/relay/") || u.contains("/proxy/")) {
+                    continue;
+                }
+                boolean dup = false;
+                for (Channel s : srcList) {
+                    if (u.equals(s.url)) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup && !pb.contains(u)) {
+                    pb.add(u);
+                }
+            }
+            if (pb.isEmpty()) {
+                probeLines.remove(ch.name);
+            }
+        }
+        // 排查用：这个台到底收进几条线路、分别是什么，一行日志全出来
+        try {
+            StringBuilder sb = new StringBuilder();
+            sb.append("台=").append(ch.name).append(" 组=").append(ch.group)
+                    .append(" 线路数=").append(srcList.size())
+                    .append(" merge=").append(mergeAllLines)
+                    .append(" smart=").append(smartPick)
+                    .append(" 命中=").append(srcIndex);
+            for (int k = 0; k < srcList.size(); k++) {
+                String u = srcList.get(k).url == null ? "" : srcList.get(k).url;
+                sb.append("\n  [").append(k + 1).append("] 组=")
+                        .append(srcList.get(k).group)
+                        .append(" 猜=").append(isGuessedOnly(u))
+                        .append(" ").append(u.length() > 90 ? u.substring(0, 90) + "..." : u);
+            }
+            android.util.Log.i("LINE", sb.toString());
+        } catch (Throwable ignored) {
         }
     }
 
@@ -1642,33 +3111,80 @@ public class MainActivity extends AppCompatActivity implements MenuOverlay.Host 
         android.util.Log.i("PLAY", "记住 " + current.name + " → " + current.url);
     }
 
-    /** 左右键切线路，只有一个源就返回 false 让按键走时移 */
+    /** 左右键切线路：官网网页 1..P 排在最前，后面跟源里的 m3u；只有一条就返回 false 让按键走时移 */
     private boolean switchSource(int dir) {
+        if (current == null) {
+            return false;
+        }
         // 列表可能因为换源、刷新而和当前台脱节，先按当前台重算一次，保证线路是全的
-        if (current != null) {
-            collectSources(current);
-        }
-        if (srcList.size() <= 1) {
+        collectSources(current);
+        int pages = pageCount(current.name);
+        int m3uCount = srcList.size();
+        int total = m3uCount + pages;
+        if (total <= 1) {
             return false;
         }
-        int next = (srcIndex + dir + srcList.size()) % srcList.size();
-        if (next == srcIndex) {
+        // 统一编号：0..P-1 = 官网网页（0 首选央视频，1 备选央视网），P..N = 源里的线路
+        int cur = useOfficial ? webPageSlot : (pages + srcIndex);
+        int next = (cur + dir + total) % total;
+        if (next == cur) {
             return false;
         }
-        Channel t = srcList.get(next);
-        srcIndex = next;
-        triedIdx.add(next);
         timeoutTries = 0;   // 手动换的线路，超时计数重新算
+        if (next < pages) {
+            // 转回官网网页：手动操作，给它重新试一次的机会
+            useOfficial = true;
+            webPageSlot = next;
+            webAltUsed = next > 0;
+            webPageFailed = false;
+            webPageFailedFor = null;
+            webToSmart = false;
+            autoLevel = 0;
+            webManualPick = true;   // 手动选的官网页，等满 45 秒
+            play(current, true);
+            showHint(pages > 1
+                    ? "线路 官网网页 " + (next + 1) + "/" + pages
+                    : "线路 官网网页");
+            return true;
+        }
+        int idx = next - pages;
+        Channel t = srcList.get(idx);
+        useOfficial = false;
+        srcIndex = idx;
+        triedIdx.add(idx);
         // 线路要等真出画面才记（见 rememberCurrentLine），这里不写，
         // 否则随手按两下左右键就把记忆改成一条播不出来的地址
         play(t, true);
-        // 切线路后提示条继续留在屏幕上，把线路号刷新一下
         showOsd(t);
+        showHint("线路 " + (next - pages + 1) + "/" + (total - pages) + "（源）");
         return true;
+    }
+
+    /** 这个台有几套官网网页：0 没有、1 只有首选、2 首选 + 备选 */
+    private int pageCount(String name) {
+        if (!webOfficial || !webViewUsable || name == null) {
+            return 0;
+        }
+        if (WebSource.pageFor(name) == null) {
+            return 0;
+        }
+        return WebSource.altPageFor(name) != null ? 2 : 1;
+    }
+
+    private String pageUrlAt(String name, int slot) {
+        if (slot == 1) {
+            return WebSource.altPageFor(name);
+        }
+        return WebSource.pageFor(name);
     }
 
     /** ExoPlayer 通路 */
     private void playExo(Channel ch) {
+        stopIjk();      // 从 IJK 退回来时把它的 native 播放器停干净，别在后台继续拉流
+        stopWeb();
+        if (webView != null) {
+            webView.setVisibility(View.GONE);
+        }
         MediaItem.Builder b = new MediaItem.Builder().setUri(ch.url);
         String u = ch.url.toLowerCase();
         if (u.contains(".m3u8")) {
@@ -1679,6 +3195,468 @@ public class MainActivity extends AppCompatActivity implements MenuOverlay.Host 
         player.setMediaItem(b.build());
         player.prepare();
         player.play();
+    }
+
+    /* ---------------- WebView 引擎（同「我的電視·一」） ---------------- */
+
+    @android.annotation.SuppressLint("JavascriptInterface")
+    public class WebBridge {
+        @android.webkit.JavascriptInterface
+        public void webPlaying() {
+            ui.post(new Runnable() {
+                @Override
+                public void run() {
+                    if (webPlaying) {
+                        return;  // 已经算过首帧了，播放中的事件每 700ms 会来一次，不用重复处理
+                    }
+                    webPlaying = true;
+                    firstFrameShown = true;
+                    hideHintSticky();   // 出画面了，"连接中"收掉
+                    ui.removeCallbacks(srcTimeoutTask);
+                    rememberCurrentLine();
+                    endSilentRetry();
+                    if (webPageMode) {
+                        markWebFail(false);   // 官网页这次真出画面了，失败计数清零
+                        rememberWebSlot();    // 记住这个台能播的是哪一套（央视频 / 央视网）
+                    }
+                    android.util.Log.i("PLAY", webPageMode ? "官网直播页出画面" : "WebView 出画面");
+                }
+            });
+        }
+
+        @android.webkit.JavascriptInterface
+        public void webNoVideo() {
+            ui.post(new Runnable() {
+                @Override
+                public void run() {
+                    if (webPlaying) {
+                        return;
+                    }
+                    if (webPageMode) {
+                        // 官网页迟迟没起 video（改版、地区限制、UA 被拒），
+                        // 先把另一套官网页试一次，再退回直链，不要让人对着网页导航发呆
+                        if (tryAltOfficialPage("没起 video")) {
+                            return;
+                        }
+                        android.util.Log.i("PLAY", "官网直播页没起 video，回落直链");
+                        webPageMode = false;
+                        webPageFailed = true;
+                        webPageFailedFor = current == null ? null : current.name;
+                        markWebFail(true);
+                        if (current != null) {
+                            // 官网这条（源列表第 0 条）不行，往下走 m3u 线路。
+                            // 关掉 useOfficial 再重播，play() 就会按档位播源里的地址
+                            useOfficial = false;
+                            if (current != null) {
+                                showHint("官网直播页播不了，换到线路 1");
+                                play(current, true);
+                            }
+                        }
+                        return;
+                    }
+                    // 连直链在网页里都走不了时间轴，直接往下换内核，别再挨个线路耗 12 秒
+                    android.util.Log.i("PLAY", "网页直链没出画面，换内核");
+                    if (switchToSmartAfterWeb()) {
+                        return;
+                    }
+                    handleFail("网页播放器没出画面");
+                }
+            });
+        }
+
+        /**
+         * 直链 HTML 里时间轴 6 秒没往前走：流断了，但 Chromium 不会给 error 事件。
+         * 官网页不在这里处理——它的播放器自己会重连，我们插手反而打断它。
+         */
+        /**
+         * 官网页已经出过画面，但播放器自己卡死了（时间轴 8 秒不往前走）。
+         * Chromium 不会给 error，只能靠脚本报上来：
+         * 先换另一套官网页（央视频 ↔ 央视网），换过还不行就退到 m3u 线路。
+         */
+        @android.webkit.JavascriptInterface
+        public void webPageStall() {
+            ui.post(new Runnable() {
+                @Override
+                public void run() {
+                    if (!webPageMode || !firstFrameShown || current == null) {
+                        return;
+                    }
+                    long now = System.currentTimeMillis();
+                    if (now - lastWebStallAt < 6000) {
+                        return;   // 卡住的判定本来就有 8 秒，别连着报几次把降级链打乱
+                    }
+                    lastWebStallAt = now;
+                    webPlaying = false;
+                    firstFrameShown = false;
+                    android.util.Log.i("PLAY", "官网页卡住不动（时间轴停住了）");
+                    if (tryAltOfficialPage("卡住不动")) {
+                        return;
+                    }
+                    useOfficial = false;
+                    markWebFail(true);
+                    showHint("官网页卡住了，换线路 1");
+                    play(current, true);
+                }
+            });
+        }
+
+        /** 调试用：官网页面里的 video 状态定时回传，黑屏时靠它看是哪一步断的 */
+        @android.webkit.JavascriptInterface
+        public void webLog(final String s) {
+            android.util.Log.i("PLAY", "网页状态 " + s);
+        }
+
+        /**
+         * 页面身份回传：出画面时报一次「当前 URL + 标题 + 正文前若干字」。
+         * 官网把无效 pid 退回首页/推荐位时，画面照样会动，但台不是那个台。
+         * 这里把页面自己的说法记下来，供上层核对台标用。
+         */
+        @android.webkit.JavascriptInterface
+        public void webIdent(final String s) {
+            android.util.Log.i("PLAY", "页面身份 " + s);
+            webIdentText = s;
+            final String id = s;
+            ui.post(new Runnable() {
+                @Override
+                public void run() {
+                    judgeWebIdentity(id);
+                }
+            });
+        }
+
+        @android.webkit.JavascriptInterface
+        public void webStalled() {
+            ui.post(new Runnable() {
+                @Override
+                public void run() {
+                    if (!webPlaying || webPageMode) {
+                        return;
+                    }
+                    long now = System.currentTimeMillis();
+                    if (now - lastWebStallAt < 3000) {
+                        return;   // 脚本每 6 秒会再报一次，别连着触发
+                    }
+                    lastWebStallAt = now;
+                    android.util.Log.i("PLAY", "网页直链卡住，重新播");
+                    webPlaying = false;
+                    firstFrameShown = false;
+                    // 交给统一的失败阶梯，不要在这里直接跳引擎：
+                    // 先看这个台还有没有别的线路，有就换一条 m3u 再试，
+                    // 线路都用完了才退到换解码器（网页档最后会转智能）
+                    handleFail("网页播放卡住不动");
+                }
+            });
+        }
+
+        @android.webkit.JavascriptInterface
+        public void webError(final String msg) {            ui.post(new Runnable() {
+                @Override
+                public void run() {
+                    android.util.Log.i("PLAY", "WebView 报错 " + msg);
+                    if (webPageMode) {
+                        // 官网页里常有广告/预告片的 video，报错不代表直播挂了，
+                        // 交给首帧超时去判，别一听错就换引擎
+                        return;
+                    }
+                    handleFail("网页播放器 " + msg);
+                }
+            });
+        }
+    }
+
+    /** WebView 通路：把地址交给 Chromium 的 HTML5 video，和「我的電視·一」同一个内核。
+     *  page 非空 = 这个台有官网直播页（网页源），只加载那个页面；
+     *  page 为空 = m3u 源，把直链塞进一段只有 video 的 HTML 里播。 */
+    private void playWeb(Channel ch, String page) {
+        stopIjk();
+        try {
+            player.stop();
+        } catch (Throwable ignored) {
+        }
+        try {
+            sysView.stopPlayback();
+        } catch (Throwable ignored) {
+        }
+        playerView.setVisibility(View.GONE);
+        if (sysView != null) {
+            sysView.setVisibility(View.GONE);
+        }
+        if (ijkView != null) {
+            ijkView.setVisibility(View.GONE);
+        }
+        if (webView == null) {
+            // WebView 内核不可用：当成一次播放失败，让失败阶梯把台切回本地解码
+            webViewUsable = false;
+            webPageFailed = true;
+            handleFail("系统 WebView 不可用");
+            return;
+        }
+        webView.setVisibility(View.VISIBLE);
+        webPlaying = false;
+        webIdentText = null;   // 换页了，上一页的台标信息作废
+        // 换了台就重新给官网直播页一次机会
+        if (ch.name != null && !ch.name.equals(webPageFailedFor)) {
+            webPageFailed = false;
+        }
+        // 源的类型在 play() 里已经定好了：有官网页就走官网页，
+        // 官网播放器自己拉流、自己重连，比我们拿直链扛更稳
+        if (page != null) {
+            webPageMode = true;
+            // 网页这条路慢，先挂个常驻提示，别让人对着一片黑
+            android.util.Log.i("PLAY", "网页档走官网直播页：" + page);
+            try {
+                webView.loadUrl(page);
+            } catch (Throwable t) {
+                webPageMode = false;
+            }
+            if (webPageMode) {
+                // 调试：探一下这套 WebView 的能力边界（WASM / MSE 的 AVC 与 HEVC / 原生 HLS）
+                ui.postDelayed(new Runnable() {
+                    @Override
+                    public void run() {
+                        try {
+                            webView.evaluateJavascript(
+                                    "(function(){"
+                                    + "var o=[];"
+                                    + "o.push('WASM='+(typeof WebAssembly));"
+                                    + "o.push('MSE='+(typeof MediaSource));"
+                                    + "function t(x){return (window.MediaSource)?MediaSource.isTypeSupported(x):'n/a';}"
+                                    + "o.push('avcMSE='+t('video/mp4;codecs=\"avc1.42E01E\"'));"
+                                    + "o.push('avcHD='+t('video/mp4;codecs=\"avc1.640028\"'));"
+                                    + "o.push('hevcMSE='+t('video/mp4;codecs=\"hvc1.1.6.L120.90\"'));"
+                                    + "o.push('hevcTag='+(document.createElement('video').canPlayType('video/mp4;codecs=\"hvc1.1.6.L120.90\"')));"
+                                    + "o.push('nativeHLS='+(document.createElement('video').canPlayType('application/vnd.apple.mpegurl')));"
+                                    + "console.log('CAP '+o.join(' '));"
+                                    + "})()", null);
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                }, 2500);
+                // 第二条保险：不指望页面里的脚本一定跑得起来（盒子上的 WebView 版本很杂），
+                // Java 这边自己每 3 秒问一次时间轴，10 秒不动就当卡住
+                webPollMax = -1;
+                webPollAt = 0;
+                ui.removeCallbacks(webPollTask);
+                ui.postDelayed(webPollTask, 3000);
+                webPageStartAt = System.currentTimeMillis();
+                ui.removeCallbacks(webProgressTask);
+                ui.postDelayed(webProgressTask, 4000);
+                // 调试：--ei webfreeze 1 出画面 10 秒后把页面里的 video 掐掉（清空 src），
+                // 造一个"页面还在、时间轴不动"的真卡死，验证看门狗能不能发现并换套
+                if (getIntent() != null && getIntent().getIntExtra("webfreeze", 0) == 1) {
+                    ui.postDelayed(new Runnable() {
+                        @Override
+                        public void run() {
+                            try {
+                                webView.evaluateJavascript(
+                                        "var vs=document.querySelectorAll('video');"
+                                                + "for(var i=0;i<vs.length;i++){try{"
+                                                + "vs[i].pause();vs[i].removeAttribute('src');"
+                                                + "vs[i].load();}catch(e){}}", null);
+                                android.util.Log.i("PLAY", "调试：已掐断页面里的 video");
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    }, 10000);
+                }
+                // 调试：--ei webstall 1 出画面 5 秒后假装"官网页卡死"，用来验证
+                // 「换另一套官网页 → 再不行退 m3u」这条链，不用真去拔网线
+                if (getIntent() != null && getIntent().getIntExtra("webstall", 0) == 1) {
+                    ui.postDelayed(new Runnable() {
+                        @Override
+                        public void run() {
+                            android.util.Log.i("PLAY", "调试：假装官网页卡住（firstFrame="
+                                    + firstFrameShown + "）");
+                            new WebBridge().webPageStall();
+                        }
+                    }, 9000);
+                }
+                // 首帧回调仍走 WebBridge；超时由 play() 末尾统一的 srcTimeoutTask 兜着
+                return;
+            }
+        }
+        webPageMode = false;
+        if (!firstFrameShown) {
+            showHintSticky("网页连接中…（官网较慢，最多等 45 秒）");   // 网页档统一用这句，和直播源区分开
+        }
+        // 地址里可能有 & 和单引号，塞进 HTML 前把引号转掉，别把属性截断
+        String url = ch.url.replace("\"", "%22");
+        String html = "<!doctype html><html><head>"
+                + "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+                + "<style>html,body{margin:0;height:100%;background:#000;overflow:hidden}"
+                + "video{width:100%;height:100%;object-fit:contain;background:#000}</style>"
+                + "</head><body><video id='v' src=\"" + url + "\" autoplay playsinline></video>"
+                + "<script>var v=document.getElementById('v');"
+                // 用时间轴判断真出画面：Chromium 在流没进来时也会显示一个"点击播放"的占位图，
+                // 那时候 readyState 已经大于 0，光看事件会误判成播放成功
+                + "var ok=false;"
+                + "function chk(){if(!ok&&v.currentTime>0.3&&v.readyState>=2){ok=true;try{ANDROID.webPlaying();}catch(e){}}}"
+                + "setInterval(chk,500);"
+                // 出画面之后还得盯着：WebView 没有"断流"事件，流一断就退回灰色占位图，
+                // 光靠 error 事件永远等不到。这里看时间轴，6 秒不往前就报一次卡死
+                + "var lastT=0,same=0;"
+                + "setInterval(function(){"
+                + "if(!ok)return;"
+                + "var t=v.currentTime;"
+                + "if(t>lastT+0.05){lastT=t;same=0;}else{"
+                + "same++;if(same>=12){same=0;try{ANDROID.webStalled();}catch(e){}}}"
+                + "},500);"
+                + "v.addEventListener('error',function(){try{ANDROID.webError('code='+(v.error?v.error.code:'?'));}catch(e){}});"
+                // 有的盒子不给自动播放，被拦就先静音再试一次
+                + "v.play().catch(function(){v.muted=true;v.play().catch(function(e){"
+                + "try{ANDROID.webError('autoplay');}catch(x){}});});"
+                // 8 秒还没走进时间轴就当这条地址在网页里放不了，交给上层降级
+                + "setTimeout(function(){if(!ok){try{ANDROID.webNoVideo();}catch(e){}}},8000);"
+                + "</script></body></html>";
+        webView.loadDataWithBaseURL("http://localhost/", html, "text/html", "utf-8", null);
+    }
+
+    private void stopWeb() {
+        ui.removeCallbacks(webPollTask);
+        ui.removeCallbacks(webProgressTask);
+        if (webView == null) {
+            return;
+        }
+        try {
+            webView.stopLoading();
+            webView.loadUrl("about:blank");
+        } catch (Throwable ignored) {
+        }
+        webPlaying = false;
+        webPageMode = false;
+        hideHintSticky();
+    }
+
+    /* ---------------- IJK 引擎 ---------------- */
+
+    private void ensureIjk() {
+        if (ijk != null) {
+            return;
+        }
+        tv.danmaku.ijk.media.player.IjkMediaPlayer mp =
+                new tv.danmaku.ijk.media.player.IjkMediaPlayer();
+        // 直播要的就是"接得住烂流"：网络断了让 ffmpeg 自己重连，别整条断掉
+        mp.setOption(tv.danmaku.ijk.media.player.IjkMediaPlayer.OPT_CATEGORY_FORMAT,
+                "reconnect", 1L);
+        mp.setOption(tv.danmaku.ijk.media.player.IjkMediaPlayer.OPT_CATEGORY_FORMAT,
+                "reconnect_streamed", 1L);
+        mp.setOption(tv.danmaku.ijk.media.player.IjkMediaPlayer.OPT_CATEGORY_FORMAT,
+                "reconnect_delay_max", 5L);
+        // 10 秒还没数据就当这次失败，交给上层换线路
+        mp.setOption(tv.danmaku.ijk.media.player.IjkMediaPlayer.OPT_CATEGORY_FORMAT,
+                "timeout", 10000000L);
+        // 一部分 CDN 按 UA 拦，跟前面对齐
+        mp.setOption(tv.danmaku.ijk.media.player.IjkMediaPlayer.OPT_CATEGORY_FORMAT,
+                "user_agent", "Lavf/58.29.100");
+        // 解不过来就丢帧，不要卡住整条时间线
+        mp.setOption(tv.danmaku.ijk.media.player.IjkMediaPlayer.OPT_CATEGORY_PLAYER,
+                "framedrop", 1L);
+        mp.setOption(tv.danmaku.ijk.media.player.IjkMediaPlayer.OPT_CATEGORY_PLAYER,
+                "max-fps-drop", 5L);
+        // 直播缓冲别堆太大，堆多了画面会越来越落后
+        mp.setOption(tv.danmaku.ijk.media.player.IjkMediaPlayer.OPT_CATEGORY_PLAYER,
+                "max-buffer-size", 4L * 1024 * 1024);
+        mp.setOption(tv.danmaku.ijk.media.player.IjkMediaPlayer.OPT_CATEGORY_PLAYER,
+                "packet-buffering", 1L);
+        mp.setOption(tv.danmaku.ijk.media.player.IjkMediaPlayer.OPT_CATEGORY_PLAYER,
+                "start-on-prepared", 1L);
+        // 硬解优先，盒子上 S905 系列解 1080p 没问题；解不了 ffmpeg 会自动回落软解
+        mp.setOption(tv.danmaku.ijk.media.player.IjkMediaPlayer.OPT_CATEGORY_PLAYER,
+                "mediacodec", 1L);
+        mp.setOption(tv.danmaku.ijk.media.player.IjkMediaPlayer.OPT_CATEGORY_PLAYER,
+                "mediacodec-auto-rotate", 1L);
+        mp.setOption(tv.danmaku.ijk.media.player.IjkMediaPlayer.OPT_CATEGORY_PLAYER,
+                "opensles", 1L);
+
+        mp.setOnPreparedListener(new tv.danmaku.ijk.media.player.IMediaPlayer.OnPreparedListener() {
+            @Override
+            public void onPrepared(tv.danmaku.ijk.media.player.IMediaPlayer mp) {
+                try {
+                    mp.setVolume(volume, volume);   // 接住记住的音量
+                    mp.start();
+                } catch (Throwable ignored) {
+                }
+            }
+        });
+        mp.setOnInfoListener(new tv.danmaku.ijk.media.player.IMediaPlayer.OnInfoListener() {
+            @Override
+            public boolean onInfo(tv.danmaku.ijk.media.player.IMediaPlayer mp, int what, int extra) {
+                if (what == tv.danmaku.ijk.media.player.IMediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START) {
+                    firstFrameShown = true;
+                    hideHintSticky();   // 出画面了，"连接中"收掉
+                    ui.removeCallbacks(srcTimeoutTask);
+                    rememberCurrentLine();
+                    endSilentRetry();
+                }
+                return false;
+            }
+        });
+        mp.setOnErrorListener(new tv.danmaku.ijk.media.player.IMediaPlayer.OnErrorListener() {
+            @Override
+            public boolean onError(tv.danmaku.ijk.media.player.IMediaPlayer mp, int what, int extra) {
+                handleFail("IJK what=" + what + " extra=" + extra);
+                return true;
+            }
+        });
+        ijk = mp;
+    }
+
+    /** IJK 通路：ffmpeg 内核，烂流丢帧接着播，不像 Exo 直接整条报错 */
+    private void playIjk(Channel ch) {
+        // 另外两个引擎先停干净，别让它们在后台继续抢带宽
+        try {
+            player.stop();
+        } catch (Throwable ignored) {
+        }
+        try {
+            sysView.stopPlayback();
+        } catch (Throwable ignored) {
+        }
+        playerView.setVisibility(View.GONE);
+        if (sysView != null) {
+            sysView.setVisibility(View.GONE);
+        }
+        ijkView.setVisibility(View.VISIBLE);
+        stopWeb();
+        if (webView != null) {
+            webView.setVisibility(View.GONE);
+        }
+        ensureIjk();
+        try {
+            ijk.reset();
+            ijk.setDisplay(ijkView.getHolder());
+            ijk.setVolume(volume, volume);
+            ijk.setDataSource(ch.url);
+            ijk.prepareAsync();
+        } catch (Throwable t) {
+            handleFail("IJK 启动失败：" + t);
+        }
+    }
+
+    /** 停掉 IJK（切到别的引擎、退出时调用） */
+    private void stopIjk() {
+        if (ijk == null) {
+            return;
+        }
+        try {
+            ijk.stop();
+        } catch (Throwable ignored) {
+        }
+        try {
+            ijk.reset();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void releaseIjk() {
+        if (ijk == null) {
+            return;
+        }
+        try {
+            ijk.release();
+        } catch (Throwable ignored) {
+        }
+        ijk = null;
     }
 
     /** 系统播放器通路：老盒子上对连续 TS / 私有协议流更宽容 */
@@ -1693,6 +3671,14 @@ public class MainActivity extends AppCompatActivity implements MenuOverlay.Host 
         }
         playerView.setVisibility(View.GONE);
         sysView.setVisibility(View.VISIBLE);
+        if (ijkView != null) {
+            ijkView.setVisibility(View.GONE);
+        }
+        stopIjk();
+        stopWeb();
+        if (webView != null) {
+            webView.setVisibility(View.GONE);
+        }
         sysView.setOnPreparedListener(new android.media.MediaPlayer.OnPreparedListener() {
             @Override
             public void onPrepared(android.media.MediaPlayer mp) {
@@ -1718,8 +3704,10 @@ public class MainActivity extends AppCompatActivity implements MenuOverlay.Host 
             public boolean onInfo(android.media.MediaPlayer mp, int what, int extra) {
                 if (what == android.media.MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START) {
                     firstFrameShown = true;
+                    hideHintSticky();   // 出画面了，"连接中"收掉
                     ui.removeCallbacks(srcTimeoutTask);
                     rememberCurrentLine();
+                    endSilentRetry();
                 }
                 return false;
             }
@@ -1739,7 +3727,35 @@ public class MainActivity extends AppCompatActivity implements MenuOverlay.Host 
     }
 
     /** 两种引擎的失败统一走这里：先重连，再切备用源，然后换引擎，最后把原因显示出来 */
+    /**
+     * 网页档播不了时，切进「智能解码」：从 Exo 开始按智能链逐级降级，
+     * 而不是固定先上 IJK。返回 true 表示已经安排重播。
+     */
+    private boolean switchToSmartAfterWeb() {
+        if (engine != 3 || autoFallback || webToSmart) {
+            return false;
+        }
+        webToSmart = true;
+        autoLevel = 0;
+        showHint("网页播不了，改用智能解码…");
+        retryCount = 0;
+        webPageFailed = true;
+        webPageFailedFor = current == null ? null : current.name;
+        markWebFail(true);
+        final int seq = playSeq;
+        ui.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                if (current != null && seq == playSeq) {
+                    play(current, true);
+                }
+            }
+        }, 600);
+        return true;
+    }
+
     private void handleFail(String detail) {
+        // 只要重新出画面就说明本次失败已翻篇，别让静默重连继续跑
         String url = current == null ? "" : current.url;
         getSharedPreferences(PREF, MODE_PRIVATE).edit()
                 .putString("lastError", (current == null ? "?" : current.name)
@@ -1790,10 +3806,14 @@ public class MainActivity extends AppCompatActivity implements MenuOverlay.Host 
             loadPlaylist(srcMain, srcBak, true);
             return;
         }
-        // 「智能」才会自动换系统播放器；软解/硬解/自动/兼容 严格按所选，不偷偷换引擎
-        if (engine == 0 && autoFallback && !autoDowngraded) {
-            autoDowngraded = true;
-            showHint("这个源 ExoPlayer 播不了，自动换系统播放器…");
+        // 「智能」才会逐级退引擎：Exo → 系统播放器 → IJK → 网页。
+        // 网页档播不了转进来的那条链只退到 IJK，不再绕回网页（免得死循环）
+        int maxLevel = webToSmart ? 2 : 3;
+        if ((autoFallback || webToSmart) && autoLevel < maxLevel) {
+            autoLevel++;
+            String to = autoLevel == 1 ? "系统播放器"
+                    : (autoLevel == 2 ? "IJK 内核" : "网页播放器（和我的电视一样）");
+            showHint("这个源播不了，自动换" + to + "…");
             retryCount = 0;
             final int seq = playSeq;
             ui.postDelayed(new Runnable() {
@@ -1806,15 +3826,87 @@ public class MainActivity extends AppCompatActivity implements MenuOverlay.Host 
             }, 1000);
             return;
         }
+        // 网页档一路走不通：转去智能解码，从 Exo 开始按智能链重新试一遍
+        if (switchToSmartAfterWeb()) {
+            return;
+        }
         // 全都试过了，把真实原因显示出来。
         // 有些线路失败不是播放器的问题，是源站直接回了一段文字（比如「官方 CDN 刚回 403」），
         // 那就把源站原话捞出来给用户看，比 what=1 extra=-1004 有用得多
         explainFailure(current, detail);
     }
 
+    /* ---------------- 断流后台重连 ---------------- */
+
+    /** 每轮间隔，太密会被源站当攻击 */
+    private static final long SILENT_INTERVAL = 8000;
+    /** 最多重试多少轮（约 2 分钟）。再多就没意义了，源真挂了 */
+    private static final int SILENT_MAX = 15;
+
+    private int silentRound = 0;
+    private boolean silentOn = false;
+    private String silentTarget = null;
+
+    private final Runnable silentRetryTask = new Runnable() {
+        @Override
+        public void run() {
+            if (!silentOn || current == null) {
+                silentOn = false;
+                return;
+            }
+            // 用户已经换台了，这个重连任务就作废，别把人家刚换的台又抢回去
+            if (silentTarget != null && !silentTarget.equals(current.name)) {
+                android.util.Log.i("PLAY", "换台了，后台重连作废");
+                silentOn = false;
+                return;
+            }
+            if (silentRound >= SILENT_MAX) {
+                android.util.Log.i("PLAY", "后台重连 " + silentRound + " 轮仍失败，停下");
+                silentOn = false;
+                return;
+            }
+            silentRound++;
+            // 每轮都重新走完整条链路：原地重连 → 换线路 → 备用源 → 换引擎
+            triedIdx.clear();
+            retryCount = 0;
+            autoLevel = 0;
+            timeoutTries = 0;
+            android.util.Log.i("PLAY", "后台重连第 " + silentRound + " 轮：" + current.name);
+            play(current, true);
+            // 间隔逐轮拉长，别把源站撞得更严
+            ui.postDelayed(this, SILENT_INTERVAL + Math.min(silentRound, 6) * 2000L);
+        }
+    };
+
+    private void startSilentRetry(long firstDelay) {
+        if (current == null) {
+            return;
+        }
+        if (silentOn) {
+            return;
+        }
+        silentOn = true;
+        silentRound = 0;
+        silentTarget = current.name;
+        ui.postDelayed(silentRetryTask, Math.max(2000L, firstDelay));
+    }
+
+    /** 画面回来了：停掉后台重连 */
+    private void endSilentRetry() {
+        if (silentOn) {
+            android.util.Log.i("PLAY", "画面已恢复，停止后台重连");
+        }
+        silentOn = false;
+        silentRound = 0;
+        silentTarget = null;
+        ui.removeCallbacks(silentRetryTask);
+    }
+
     private void explainFailure(final Channel ch, final String detail) {
         if (ch == null || ch.url == null) {
             showFail(detail);
+            // 没有可探测的地址也不躺平，照常后台重连
+            startSilentRetry(SILENT_INTERVAL);
             return;
         }
         new Thread(new Runnable() {
@@ -1858,7 +3950,23 @@ public class MainActivity extends AppCompatActivity implements MenuOverlay.Host 
                 ui.post(new Runnable() {
                     @Override
                     public void run() {
+                        // 走到这里说明这个台的线路已经全试过了，源站还在冷却就没什么可等，
+                        // 直接把源站原话摆出来，别让用户干等
                         showFail(r == null ? detail : r);
+                        // 源站自己会说「30 秒后再向官方请求」，按它给的节奏回来，
+                        // 比固定 8 秒一轮瞎撞强：撞太密反而延长冷却
+                        long wait = SILENT_INTERVAL;
+                        if (r != null) {
+                            java.util.regex.Matcher m = java.util.regex.Pattern
+                                    .compile("(\\d+)\\s*秒后").matcher(r);
+                            if (m.find()) {
+                                try {
+                                    wait = Math.min(Long.parseLong(m.group(1)) * 1000L + 2000L, 90000L);
+                                } catch (Throwable ignored) {
+                                }
+                            }
+                        }
+                        startSilentRetry(wait);
                     }
                 });
             }
@@ -1935,32 +4043,49 @@ public class MainActivity extends AppCompatActivity implements MenuOverlay.Host 
 
     /** 切到相邻分组的最后一个（往上翻）或第一个（往下翻）频道 */
     private boolean jumpAdjacentGroup(int delta) {
-        List<String> gs = groupLabels;
-        if (gs == null || gs.size() <= 1) {
+        // 在收藏视图里不跳组：收藏本来就没分组顺序
+        if (groupAdapter == null || currentGroup == null) {
             return false;
         }
-        int gi = currentGroup == null ? 0 : gs.indexOf(currentGroup);
+        int n = groupAdapter.getItemCount();
+        if (n <= 1) {
+            return false;
+        }
+        int gi = -1;
+        for (int i = 0; i < n; i++) {
+            if (currentGroup.equals(groupAdapter.groupAt(i))) {
+                gi = i;
+                break;
+            }
+        }
         if (gi < 0) {
-            gi = 0;
-        }
-        int next = gi + delta;
-        if (next < 0) {
-            next = gs.size() - 1;
-        }
-        if (next >= gs.size()) {
-            next = 0;
-        }
-        String g = gs.get(next);
-        currentGroup = "全部".equals(g) ? null : g;
-        refreshList();
-        List<Channel> list = adapter.getData();
-        if (list.isEmpty()) {
             return false;
         }
-        int idx = delta > 0 ? 0 : list.size() - 1;
-        play(list.get(idx), false);
-        listView.scrollToPosition(idx);
-        return true;
+        // 顺着方向找下一个非空分组；空组/全隐藏的直接跳过
+        for (int k = 1; k < n; k++) {
+            int next = ((gi + delta * k) % n + n) % n;
+            if (next == gi) {
+                break;
+            }
+            String g = groupAdapter.groupAt(next);
+            if (g == null || FAV.equals(g)) {
+                continue;   // 第 0 项是「收藏」，不算相邻分组
+            }
+            // 走分组栏自己的选中逻辑：蓝底高亮、右侧过滤一起换
+            String prev = currentGroup;
+            groupAdapter.pickAt(next);
+            List<Channel> list = adapter.getData();
+            if (list.isEmpty()) {
+                continue;
+            }
+            int idx = delta > 0 ? 0 : list.size() - 1;
+            android.util.Log.i("PLAY", "跨选分类：" + prev + " → " + g + "（第 "
+                    + (idx + 1) + " 台）");
+            play(list.get(idx), false);
+            listView.scrollToPosition(idx);
+            return true;
+        }
+        return false;
     }
 
     /* ---------------- 时移 ---------------- */
@@ -2079,10 +4204,6 @@ public class MainActivity extends AppCompatActivity implements MenuOverlay.Host 
             menuDragLastY = ev.getY();
             menuDragStartY = ev.getY();
             menuScrolled = false;
-            if (debugInput) {
-                showHint("触摸 a=0 x=" + Math.round(x) + " y=" + Math.round(ev.getY())
-                        + (volDragActive ? " 音量拖动" : chDragActive ? " 换台拖动" : ""));
-            }
         } else if (act == android.view.MotionEvent.ACTION_MOVE && menuDragActive) {
             float dy = ev.getY() - menuDragLastY;
             menuDragLastY = ev.getY();
@@ -2153,9 +4274,6 @@ public class MainActivity extends AppCompatActivity implements MenuOverlay.Host 
         } else if (act == android.view.MotionEvent.ACTION_UP) {
             float dy = ev.getY() - touchDownY;
             long dt = android.os.SystemClock.uptimeMillis() - touchDownT;
-            if (debugInput) {
-                showHint("抬起 dy=" + Math.round(dy) + " ms=" + dt);
-            }
             // 有些模拟器（MuMu 默认就是这样）把滚轮换成一次又短又带位移的「轻扫」：
             // 在列表上就是滚动，在画面上就成了这里的一次 DOWN→UP。
             // 位移够大，短促的上下扫 = 一格滚轮，按位移方向调音量，并且不再当点击去弹菜单。
@@ -2188,9 +4306,6 @@ public class MainActivity extends AppCompatActivity implements MenuOverlay.Host 
             v = event.getAxisValue(android.view.MotionEvent.AXIS_SCROLL);
         }
         if (event.getAction() != android.view.MotionEvent.ACTION_SCROLL && v == 0f) {
-            if (debugInput) {
-                showHint("通用事件 a=" + event.getAction() + " v=" + v);
-            }
             return super.dispatchGenericMotionEvent(event);
         }
         lastScrollAt = android.os.SystemClock.uptimeMillis();
@@ -2222,10 +4337,6 @@ public class MainActivity extends AppCompatActivity implements MenuOverlay.Host 
                 float v = e.getAxisValue(android.view.MotionEvent.AXIS_VSCROLL);
                 if (v == 0f) {
                     v = e.getAxisValue(android.view.MotionEvent.AXIS_SCROLL);
-                }
-                if (debugInput) {
-                    showHint("画面事件 a=" + e.getAction() + " v=" + v
-                            + " h=" + e.getAxisValue(android.view.MotionEvent.AXIS_HSCROLL));
                 }
                 if (e.getAction() != android.view.MotionEvent.ACTION_SCROLL && v == 0f) {
                     return false;
@@ -2435,8 +4546,8 @@ public class MainActivity extends AppCompatActivity implements MenuOverlay.Host 
         }
         digitBuf.append(d);
         int n = parseDigits();
-        List<Channel> list = adapter == null ? null : adapter.getData();
-        String name = (list != null && n >= 1 && n <= list.size()) ? list.get(n - 1).name : null;
+        Channel hit = findByNumber(n);
+        String name = hit != null ? hit.name : null;
         digitNumView.setTextSize(64);   // 语音报台名用过 42sp，这里恢复数字字号
         ui.removeCallbacks(hideSwitchCardTask);
         showDigitOverlay(digitBuf.toString(), name);
@@ -2471,8 +4582,8 @@ public class MainActivity extends AppCompatActivity implements MenuOverlay.Host 
             }
             int n = parseDigits();
             digitBuf.setLength(0);
-            List<Channel> list = adapter == null ? null : adapter.getData();
-            if (list == null || n < 1 || n > list.size()) {
+            Channel hit = findByNumber(n);
+            if (hit == null) {
                 showHint("没有第 " + n + " 个频道");
                 // 数字先留在屏幕中间，让人看清自己输了几位，1.2 秒后再收
                 showDigitOverlay(String.valueOf(n), null);
@@ -2485,7 +4596,18 @@ public class MainActivity extends AppCompatActivity implements MenuOverlay.Host 
                 return;
             }
             hideDigitOverlay();
-            play(list.get(n - 1), false);
+            // 这台可能在别的分组里，先把左侧分组切过去，菜单打开时焦点才对得上
+            if (currentGroup != null && groupAdapter != null && hit.group != null
+                    && !currentGroup.equals(hit.group) && !hiddenGroups.contains(hit.group)) {
+                int cnt = groupAdapter.getItemCount();
+                for (int i = 0; i < cnt; i++) {
+                    if (hit.group.equals(groupAdapter.groupAt(i))) {
+                        groupAdapter.pickAt(i);
+                        break;
+                    }
+                }
+            }
+            play(hit, false);
         }
     };
 
@@ -2502,6 +4624,12 @@ public class MainActivity extends AppCompatActivity implements MenuOverlay.Host 
         if (sysMp != null) {
             try {
                 sysMp.setVolume(volume, volume);
+            } catch (Throwable ignored) {
+            }
+        }
+        if (ijk != null) {
+            try {
+                ijk.setVolume(volume, volume);
             } catch (Throwable ignored) {
             }
         }
@@ -2638,6 +4766,7 @@ public class MainActivity extends AppCompatActivity implements MenuOverlay.Host 
     private void hideSidebar() {
         ui.removeCallbacks(sidebarHideTask);
         sidebar.setVisibility(View.GONE);
+        updateSrcTag();   // 菜单收了，源标记回来
         // 列表收起来后焦点别留在频道条目上：
         // 不然确认键会被条目吃掉当成「选中这个台」，暂停/时移就按不出来了
         View f = getCurrentFocus();
@@ -2697,24 +4826,64 @@ public class MainActivity extends AppCompatActivity implements MenuOverlay.Host 
     @Override
     public List<String> lineLabels() {
         List<String> l = new ArrayList<>();
-        l.add("主源 · " + shortAddr(srcMain));
+        // 每次打开菜单都按当前台重算一遍：和左右键切线路用的是同一份 srcList，
+        // 菜单里看到的条数、顺序，跟按左右键能切到的一模一样
+        if (current != null) {
+            collectSources(current);
+        }
+        if (srcList.isEmpty()) {
+            l.add("（这个台没有可用线路）");
+            return l;
+        }
+        // 清单里这个台写了几行，这里就列几行：不合并、不按 URL 去重。
+        // 哪条能播由播放器自己试，用户想手挑就点这一条
+        for (int i = 0; i < srcList.size(); i++) {
+            Channel c = srcList.get(i);
+            String u = c.url == null ? "" : c.url;
+            String kind = u.contains("/relay/") ? "中继"
+                    : u.contains("/proxy/") ? "内网代理"
+                    : u.startsWith("http") ? "直连" : "其他";
+            StringBuilder sb = new StringBuilder();
+            sb.append(i + 1).append('/').append(srcList.size()).append("  ");
+            if (c.group != null && !c.group.isEmpty()) {
+                sb.append("[").append(c.group).append("] ");
+            }
+            sb.append(kind);
+            if (i == srcIndex) {
+                sb.append("  ◀ 正在用");
+            }
+            l.add(sb.toString());
+        }
+        // 顺手把主/备源切换放在最后，临时换源不用钻设置页
+        l.add((usingBackup ? "切换：主源 " : "✓ 主源 ") + shortAddr(srcMain));
         if (srcBak != null && !srcBak.isEmpty()) {
-            l.add("备用源 · " + shortAddr(srcBak));
+            l.add((usingBackup ? "✓ 备用源 " : "切换：备用源 ") + shortAddr(srcBak));
         }
         return l;
     }
 
     @Override
     public int lineIndex() {
-        return usingBackup ? 1 : 0;
+        return srcIndex;
     }
 
     @Override
     public void chooseLine(int index) {
-        if (index == 0) {
+        if (index >= 0 && index < srcList.size()) {
+            Channel t = srcList.get(index);
+            srcIndex = index;
+            triedIdx.add(index);
+            timeoutTries = 0;
+            play(t, true);
+            showOsd(t);
+            return;
+        }
+        // 排在线路后面的两项是数据源
+        int p = index - srcList.size();
+        if (p == 0 && usingBackup) {
             usingBackup = false;
             loadPlaylist(srcMain, srcBak, false);
-        } else {
+        } else if (p == 1 && srcBak != null && !srcBak.isEmpty() && !usingBackup) {
             usingBackup = true;
             loadPlaylist(srcMain, srcBak, true);
         }
@@ -2743,9 +4912,15 @@ public class MainActivity extends AppCompatActivity implements MenuOverlay.Host 
     }
 
     private void applyDecoderMode() {
-        engine = (decoderMode == 2 || decoderMode == 3) ? 1 : 0;  // 原生 / 内置走系统播放器
+        if (decoderMode == 7) {
+            engine = 2;                                            // IJK
+        } else if (decoderMode == 8) {
+            engine = 3;                                            // WebView
+        } else {
+            engine = (decoderMode == 2 || decoderMode == 3) ? 1 : 0;  // 原生 / 内置走系统播放器
+        }
         softDecode = (decoderMode == 0 || decoderMode == 6);      // 软解、兼容：优先软解
-        autoFallback = decoderMode == 4;                          // 只有「智能」会自动换系统播放器
+        autoFallback = decoderMode == 4;                          // 只有「智能」会自动降级
     }
 
     @Override
@@ -2758,7 +4933,63 @@ public class MainActivity extends AppCompatActivity implements MenuOverlay.Host 
         l.add("智能");
         l.add("自动");
         l.add("兼容");
+        l.add("IJK（最抗断）");
+        l.add("网页（官网直播页·最稳）");
         return l;
+    }
+
+    /** 这一路视频真正在跑的引擎：网页档碰到没有官网直播页的台（卫视/地方台）
+     *  会被 webToSmart 临时改走 Exo → 系统 → IJK，此时 engine 字段还停在 3，不能直接拿来显示 */
+    private int effEngine() {
+        if (engine == 3 && webToSmart) {
+            return autoLevel >= 2 ? 2 : (autoLevel == 1 ? 1 : 0);
+        }
+        return engine;
+    }
+
+    /** 这一路视频实际在跑的引擎名，左下角源标记第二行和菜单里的「在用」都用它 */
+    private String engineNowLabel() {
+        switch (effEngine()) {
+            case 1:
+                return "系统";
+            case 2:
+                return "IJK";
+            case 3:
+                return "网页";
+            default:
+                return softDecode ? "Exo软解" : "Exo硬解";
+        }
+    }
+
+    /** 设置项按档位对应的引擎名，用来判断「在用」跟设置是否一致 */
+    private String decoderSetLabel() {
+        switch (decoderMode) {
+            case 0:
+                return "Exo软解";
+            case 2:
+            case 3:
+                return "系统";
+            case 6:
+                return "Exo软解";
+            case 7:
+                return "IJK";
+            case 8:
+                return "网页";
+            case 4:
+            case 5:
+                return "Exo硬解";   // 智能/自动都从 ExoPlayer 硬解起步
+            default:
+                return "Exo硬解";
+        }
+    }
+
+    @Override
+    public String engineNowName() {
+        // 设置项是「希望用哪档」，这里给的是这一路视频实际在跑的引擎。
+        // 智能/自动会往下退（Exo → 系统 → IJK），网页档放不出来也会临时改走这条链，
+        // 两者不一致时才把「在用」写出来，一致就不重复占地方。
+        String now = engineNowLabel();
+        return now.equals(decoderSetLabel()) ? "" : now;
     }
 
     @Override
@@ -2771,7 +5002,8 @@ public class MainActivity extends AppCompatActivity implements MenuOverlay.Host 
         if (index == decoderMode) {
             return;
         }
-        autoDowngraded = false;
+        autoLevel = 0;
+        webToSmart = false;
         int oldEngine = engine;
         decoderMode = index;
         applyDecoderMode();
@@ -2787,6 +5019,7 @@ public class MainActivity extends AppCompatActivity implements MenuOverlay.Host 
                 sysView.stopPlayback();
             } catch (Exception ignored) {
             }
+            stopIjk();
             if (current != null) {
                 play(current, true);
             }
@@ -2908,7 +5141,7 @@ public class MainActivity extends AppCompatActivity implements MenuOverlay.Host 
     /** 按分组过滤后重新提交给列表，同时重建左侧分组栏 */
     private void refreshList() {
         List<String> gs = new ArrayList<>();
-        gs.add("全部");
+        gs.add(FAV);
         java.util.Set<String> seen = new java.util.LinkedHashSet<>();
         for (Channel c : all) {
             if (c.group == null || hiddenGroups.contains(c.group)) {
@@ -2931,34 +5164,186 @@ public class MainActivity extends AppCompatActivity implements MenuOverlay.Host 
     }
 
     /**
+     * 给全部频道编台号：按分组栏的顺序（收藏以后、央视、卫视……），
+     * 组内按清单里的先后，从 1 连续往下排，一个体系排到底，不分组各排一套。
+     * 隐藏的分组不占号；同名台只占一个号（和列表里只留一行口径一致）。
+     */
+    private void assignNumbers() {
+        // 一个体系从头排到尾：先按分组栏的顺序，每组内部按清单先后，
+        // 组内同名台（同一台写了几条地址）共用一个号，所以组里一定是 1、2、3… 往上走的
+        java.util.HashMap<String, Integer> noOf = new java.util.HashMap<>();
+        List<String> order = new ArrayList<>();
+        for (Channel c : all) {
+            if (c.group != null && !c.group.isEmpty()
+                    && !hiddenGroups.contains(c.group) && !order.contains(c.group)) {
+                order.add(c.group);
+            }
+        }
+        int n = 0;
+        nameNo.clear();
+        for (String g : order) {
+            for (Channel c : all) {
+                if (c.name == null || !g.equals(c.group)) {
+                    continue;
+                }
+                String key = g + "\u0001" + c.name;
+                if (!noOf.containsKey(key)) {
+                    noOf.put(key, ++n);
+                }
+                if (!nameNo.containsKey(c.name)) {
+                    nameNo.put(c.name, noOf.get(key));
+                }
+            }
+        }
+        for (Channel c : all) {
+            if (c.name == null) {
+                continue;
+            }
+            boolean ungrouped = c.group == null || c.group.isEmpty();
+            boolean hidden = c.group != null && hiddenGroups.contains(c.group);
+            String key = (c.group == null ? "" : c.group) + "\u0001" + c.name;
+            if (ungrouped && !hidden && !noOf.containsKey(key)) {
+                noOf.put(key, ++n);   // 没分组的零散台排在最后
+                if (!nameNo.containsKey(c.name)) {
+                    nameNo.put(c.name, n);
+                }
+            }
+        }
+        for (Channel c : all) {
+            Integer v = c.name == null ? null
+                    : noOf.get((c.group == null ? "" : c.group) + "\u0001" + c.name);
+            if (v == null && c.name != null) {
+                v = nameNo.get(c.name);   // 本组没编上号（比如收藏视图里的），按名字找
+            }
+            c.no = v == null ? 0 : v;
+        }
+    }
+
+    /** 收藏 / 取消收藏某个台（同名台算一个，跨分组通用） */
+    private void toggleFav(String name) {
+        if (name == null || name.isEmpty()) {
+            return;
+        }
+        boolean on;
+        if (!favs.remove(name)) {
+            favs.add(name);
+            on = true;
+        } else {
+            on = false;
+        }
+        saveFavs();
+        android.util.Log.i("PLAY", (on ? "收藏 " : "取消收藏 ") + name
+                + "（共 " + favs.size() + " 个）");
+        if (adapter != null) {
+            adapter.setFavs(favs);
+        }
+        refreshList();
+        android.widget.Toast.makeText(this, on ? "已收藏：" + name : "已取消收藏：" + name,
+                android.widget.Toast.LENGTH_SHORT).show();
+    }
+
+    private void saveFavs() {
+        StringBuilder sb = new StringBuilder();
+        for (String s : favs) {
+            sb.append(s).append('\n');
+        }
+        getSharedPreferences(PREF, MODE_PRIVATE).edit()
+                .putString("favs", sb.toString()).apply();
+    }
+
+    private void loadFavs() {
+        favs.clear();
+        String s = getSharedPreferences(PREF, MODE_PRIVATE).getString("favs", "");
+        if (s != null) {
+            for (String line : s.split("\n")) {
+                if (!line.trim().isEmpty()) {
+                    favs.add(line.trim());
+                }
+            }
+        }
+        if (adapter != null) {
+            adapter.setFavs(favs);
+        }
+    }
+
+    /** 按台号找频道（台号是所有分组统一排的一套号，切分组不变），找不到返回 null */
+    private Channel findByNumber(int n) {
+        if (n <= 0) {
+            return null;
+        }
+        for (Channel c : all) {
+            if (c.no == n) {
+                return c;
+            }
+        }
+        return null;
+    }
+
+    /**
      * 只按当前分组过滤右侧频道列表，不重建左侧分组栏
      * （分组栏一重建焦点就没了，光标在分组上移动时不能碰它）
      */
+    /** 同一个分组里同名台写了几条地址 */
+    private int lineCountOf(String name, String group) {
+        int n = 0;
+        for (Channel c : all) {
+            if (name != null && name.equals(c.name)
+                    && (group == null ? c.group == null : group.equals(c.group))) {
+                n++;
+            }
+        }
+        return n;
+    }
+
     private void filterChannels() {
+        assignNumbers();
         List<Channel> visible = new ArrayList<>();
         // 同一个频道名写了多条地址时，列表里只留一行（和 主流播放器 一样），
         // 那几条地址不丢，仍在 all 里，播放时按同名聚合成左右键的线路
         java.util.HashSet<String> seen = new java.util.HashSet<>();
+        java.util.Map<String, Integer> pos = new java.util.HashMap<>();
         int lineTotal = 0;
         for (Channel c : all) {
             if (c.group != null && hiddenGroups.contains(c.group)) {
                 continue;
             }
-            if (currentGroup == null || currentGroup.equals(c.group)) {
+            boolean wanted = currentGroup == null
+                    ? favs.contains(c.name)                 // 收藏视图
+                    : currentGroup.equals(c.group);
+            if (wanted) {
                 lineTotal++;
                 // 口径按偏好走：按分组时 key 带上分组，不同组的同名台各占一行
-                String key = mergeAllLines
-                        ? String.valueOf(c.name)
-                        : c.group + "\u0001" + c.name;
+                String key;
+                if (currentGroup == null) {
+                    // 收藏视图里同名台只占一行：同一个台在不同分组写法不一样时
+                    // （湖南卫视在「央视频」只有一条坏的中继，在「卫视」有三条直连），
+                    // 留线路最多的那份，点进去才是能播的那个
+                    key = String.valueOf(c.name);
+                } else {
+                    key = mergeAllLines
+                            ? String.valueOf(c.name)
+                            : c.group + "\u0001" + c.name;
+                }
                 if (!seen.add(key)) {
+                    if (currentGroup == null) {
+                        Integer pi = pos.get(key);
+                        if (pi != null && lineCountOf(c.name, c.group)
+                                > lineCountOf(visible.get(pi).name, visible.get(pi).group)) {
+                            visible.set(pi, c);
+                        }
+                    }
                     continue;
                 }
+                pos.put(key, visible.size());
                 visible.add(c);
             }
         }
         adapter.submit(visible);
         String base = (usingBak2 ? "备用源 2" : (usingBackup ? "备用源" : "主源"))
                 + " · " + visible.size() + " 个频道";
+        if (currentGroup == null && visible.isEmpty()) {
+            base = "收藏夹是空的 · 在频道上长按 OK 就能收藏";
+        }
         status.setText(lineTotal > visible.size() ? base + " · " + lineTotal + " 条线路" : base);
 
         // 电视上一进来焦点会飘到齿轮上，这里把它按回正在播的频道
@@ -2973,24 +5358,40 @@ public class MainActivity extends AppCompatActivity implements MenuOverlay.Host 
      * 侧栏宽度跟着最长的频道名和分组名走，别白白占掉半个屏幕。
      * 名字特别长的时候给个上限，自动省略号兜底。
      */
+    /**
+     * 条目里除了字之外占掉的宽度（dp）：
+     * logo 44 + 文字左边距 10 + 条目左右内边距 16
+     * + 侧栏内边距 20 + 分隔线 1 + 列表左边距 4 + 列表右边距 12 + 右侧滚动条 14
+     * + 收起余量 8
+     */
+    static final int CHROME_DP = 44 + 10 + 16 + 20 + 1 + 4 + 12 + 14 + 8;
+
     private void fitSidebarWidth() {
-        if (sidebar == null || groupView == null || adapter == null) {
+        if (sidebar == null || groupView == null || adapter == null || listView == null) {
             return;
         }
         float dm = getResources().getDisplayMetrics().density;
         float sd = getResources().getDisplayMetrics().scaledDensity;
         android.graphics.Paint p = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
 
-        // 频道名 15sp；条目里还有 logo 44dp、内边距 16dp、间隔 10dp、右侧留白 14dp
+        // 台号列按最长的号量（现在是 1..几百），别用固定 42dp 白占地方
+        android.graphics.Paint pn = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+        pn.setTextSize(18f * sd);
+        pn.setTypeface(android.graphics.Typeface.MONOSPACE);
+        float noMax = pn.measureText("8888");
+        int noCol = (int) Math.max(noMax, 18 * dm) + (int) (6 * dm);
+
+        // 频道名 15sp；条目里还有 台号列、logo 44dp、内边距 16dp、间隔 10dp、右侧滑块 14dp
         p.setTextSize(15f * sd);
         float nameMax = 0;
         List<Channel> data = adapter.getData();
         if (data != null) {
             for (Channel c : data) {
-                nameMax = Math.max(nameMax, p.measureText(c.name));
+                nameMax = Math.max(nameMax, p.measureText(c.name == null ? "" : c.name));
             }
         }
-        int chW = (int) (nameMax + (44 + 16 + 10 + 14) * dm);
+        // 多留一点余量：字宽量出来总比实际排出来紧一点，不留就会剩个「…」
+        int chW = (int) (nameMax * 1.04f + noCol + (CHROME_DP) * dm) + (int) (8 * dm);
 
         // 分组名 15sp，条目内边距 16dp，右侧留白 10dp
         float gMax = 0;
@@ -2998,7 +5399,7 @@ public class MainActivity extends AppCompatActivity implements MenuOverlay.Host 
             gMax = Math.max(gMax, p.measureText(g));
         }
         int gW = (int) (gMax + 26 * dm);
-        int gMin = (int) (76 * dm);
+        int gMin = (int) (72 * dm);
         if (gW < gMin) {
             gW = gMin;
         }
@@ -3007,17 +5408,60 @@ public class MainActivity extends AppCompatActivity implements MenuOverlay.Host 
         int total = gW + div + chW;
 
         int screenW = getResources().getDisplayMetrics().widthPixels;
-        int maxW = Math.min((int) (screenW * 0.46f), (int) (480 * dm));
-        int minW = Math.min((int) (300 * dm), (int) (screenW * 0.8f));
-        if (total > maxW) {
-            total = maxW;
+
+        adapter.setNameLines(1);
+        adapter.setShowLogo(true);
+        adapter.setShowNo(true);
+
+        // 名字长的时候容易只剩「…」，上限放宽到屏幕一半多一点
+        int maxW = Math.min((int) (screenW * 0.56f), (int) (620 * dm));
+        int minW = Math.min((int) (262 * dm), (int) (screenW * 0.7f));
+        // 窄屏（手机）上 minW 反而比 maxW 大，最终宽度是按大的那个算的，
+        // 所以判断"装不装得下"要用这个真实预算，不能只看 maxW
+        int budget = Math.max(maxW, minW);
+        if (budget > screenW * 0.84f) {
+            budget = (int) (screenW * 0.84f);
+        }
+        if (minW > budget) {
+            minW = budget;
+        }
+
+        // 窄屏（手机/小屏盒子）先藏台标，腾出 44dp 给名字
+        final boolean showLogo = screenW / dm >= 480f;
+        adapter.setShowLogo(showLogo);
+        final int chromeDp = showLogo ? CHROME_DP : CHROME_DP - 44;
+
+        // 屏窄、名字长的时候光靠加宽是不够的（宽度到顶还是「CCT…」）：
+        // 到顶就按缺口把频道名字号缩小，最少缩到 10.5sp，保证整名能露出来
+        if (total > budget) {
+            int availForName = budget - gW - div - noCol - (int) (chromeDp * dm) - (int) (8 * dm);
+            if (availForName > 0 && nameMax > 0) {
+                float scale = availForName / (nameMax * 1.04f);
+                if (scale < 1f) {
+                    float sp = Math.max(10.5f, 15f * scale);
+                    adapter.setNameSp(sp);
+                    p.setTextSize(sp * sd);
+                    float nm2 = 0;
+                    for (Channel c : data) {
+                        nm2 = Math.max(nm2, p.measureText(c.name == null ? "" : c.name));
+                    }
+                    nameMax = nm2;
+                    chW = (int) (nameMax * 1.04f + noCol + chromeDp * dm) + (int) (8 * dm);
+                    total = gW + div + chW;
+                }
+            }
+        }
+
+        if (total > budget) {
+            total = budget;
         }
         if (total < minW) {
             total = minW;
         }
         chW = total - gW - div;
-        if (chW < (int) (150 * dm)) {
-            chW = (int) (150 * dm);
+        int chMin = Math.min((int) (150 * dm), budget - gW - div);
+        if (chW < chMin) {
+            chW = chMin;
             total = gW + div + chW;
         }
 
@@ -3031,6 +5475,31 @@ public class MainActivity extends AppCompatActivity implements MenuOverlay.Host 
             glp.width = gW;
             groupView.setLayoutParams(glp);
         }
+
+        // 量得再准也可能差几像素（不同系统字体、缩放），排完再看一眼：
+        // 列表真实宽度还装不下最长的名字，就按差值把侧栏补宽，补到上限为止
+        final float needName = nameMax * 1.04f;
+        final int needPx = (int) (needName + noCol + ((showLogo ? 44 : 0) + 10 + 16 + 14) * dm);
+        final int capW = budget;
+        listView.post(new Runnable() {
+            @Override
+            public void run() {
+                int have = listView.getWidth();
+                if (have <= 0 || have >= needPx) {
+                    return;
+                }
+                int deficit = needPx - have;
+                android.view.ViewGroup.LayoutParams p2 = sidebar.getLayoutParams();
+                if (p2 == null) {
+                    return;
+                }
+                int want = Math.min(p2.width + deficit + (int) (4 * dm), capW);
+                if (want > p2.width) {
+                    p2.width = want;
+                    sidebar.setLayoutParams(p2);
+                }
+            }
+        });
     }
 
     @Override
@@ -3042,7 +5511,6 @@ public class MainActivity extends AppCompatActivity implements MenuOverlay.Host 
         l.add((showClock ? "✓ 显示时间" : "✕ 显示时间"));
         l.add((listEpg ? "✓ 频道列表显示 EPG" : "✕ 频道列表显示 EPG"));
         l.add((osdEpg ? "✓ 换台提示显示 EPG" : "✕ 换台提示显示 EPG"));
-        l.add((debugInput ? "✓ 输入诊断（滚轮时显示事件码）" : "✕ 输入诊断（滚轮时显示事件码）"));
         return l;
     }
 
@@ -3081,12 +5549,6 @@ public class MainActivity extends AppCompatActivity implements MenuOverlay.Host 
                 if (current != null && osdBar != null && osdBar.getVisibility() == View.VISIBLE) {
                     showOsd(current);
                 }
-                break;
-            case 6:
-                debugInput = !debugInput;
-                getSharedPreferences(PREF, MODE_PRIVATE).edit()
-                        .putBoolean("debugInput", debugInput).apply();
-                showHint(debugInput ? "输入诊断已开，滚一下滚轮看屏幕上的事件码" : "输入诊断已关");
                 break;
             default:
                 break;
@@ -3208,11 +5670,24 @@ public class MainActivity extends AppCompatActivity implements MenuOverlay.Host 
         l.add((rememberLast ? "✓ 记住上次看的频道" : "✕ 记住上次看的频道"));
         l.add((reverseStep ? "✓ 换台反转（上下键对调）" : "✕ 换台反转（上下键对调）"));
         l.add((crossGroup ? "✓ 跨选分类（翻到头跳相邻分组）" : "✕ 跨选分类（翻到头跳相邻分组）"));
-        l.add((mergeAllLines ? "✓ 合并同名台线路" : "✕ 合并同名台线路"));
-        l.add((rememberLine ? "✓ 记忆多源（记住每个台用第几条线路）" : "✕ 记忆多源（记住每个台用第几条线路）"));
+        l.add((mergeAllLines ? "✓ 合并同名台线路（不同分组也当一个台）" : "✕ 合并同名台线路（不同分组也当一个台）"));
+        l.add((smartPick ? "✓ 自动挑线（直连优先、中继垫底）" : "✕ 自动挑线（直连优先、中继垫底）"));
+        l.add((borrowGroup ? "✓ 跨组借线（本组线路全挂了，再借别组的同名台）"
+                : "✕ 跨组借线（本组线路全挂了，再借别组的同名台）"));
+        l.add((borrowSrc ? "✓ 跨源借线（借同一服务 txt 和备用源的同名台）"
+                : "✕ 跨源借线（借同一服务 txt 和备用源的同名台）"));
+        l.add((rememberLine ? "✓ 记忆多源（记住每个台用第几条线路、哪套官网页）" : "✕ 记忆多源（记住每个台用第几条线路、哪套官网页）"));
         l.add((timeshift ? "✓ 开启时移（确认键暂停；暂停后左右键 30 秒快退/快进，直播时左右键仍是切线路）"
                 : "✕ 开启时移（确认键暂停；暂停后左右键 30 秒快退/快进，直播时左右键仍是切线路）"));
         l.add((autoBoot() ? "✓ 开机自动启动" : "✕ 开机自动启动"));
+        l.add((voiceBySharjeck ? "✓ 语音识别：夏杰（云端，识别准）"
+                : "✕ 语音识别：本地（离线，不联网也能用）"));
+        l.add((webOfficial ? "✓ 官网直播页（网页档走央视官网，流自己重连，最稳）"
+                : "✕ 官网直播页（网页档直接播线路地址）"));
+        boolean curFav = current != null && favs.contains(current.name);
+        l.add(curFav ? "★ 取消收藏当前台（" + current.name + "）"
+                : "☆ 收藏当前台" + (current == null ? "" : "（" + current.name + "）")
+                + " · 频道列表里长按 OK 也可以");
         l.add("清除数据（恢复默认设置）");
         return l;
     }
@@ -3224,6 +5699,17 @@ public class MainActivity extends AppCompatActivity implements MenuOverlay.Host 
 
     @Override
     public void choosePref(int index) {
+        // 「收藏当前台」这一条是动作用，不是开关：它固定排在「清除数据」前面
+        if (index == prefLabels().size() - 2) {
+            if (current != null) {
+                toggleFav(current.name);
+            }
+            return;
+        }
+        if (index == prefLabels().size() - 1) {
+            confirmClearData();
+            return;
+        }
         switch (index) {
             case 0:
                 rememberLast = !rememberLast;
@@ -3238,32 +5724,109 @@ public class MainActivity extends AppCompatActivity implements MenuOverlay.Host 
                 toggleMergeAllLines();
                 break;
             case 4:
+                smartPick = !smartPick;
+                if (current != null) {
+                    play(current, true);
+                }
+                break;
+            case 5:
+                borrowGroup = !borrowGroup;
+                break;
+            case 6:
+                borrowSrc = !borrowSrc;
+                break;
+            case 7:
                 rememberLine = !rememberLine;
                 if (!rememberLine) {
                     // 关掉就把记住的线路清干净，免得下次又跳回去
                     android.content.SharedPreferences sp = getSharedPreferences(PREF, MODE_PRIVATE);
                     android.content.SharedPreferences.Editor ed = sp.edit();
                     for (String k : sp.getAll().keySet()) {
-                        if (k.startsWith("line_")) {
+                        if (k.startsWith("line_") || k.startsWith("webslot_")) {
                             ed.remove(k);
                         }
                     }
                     ed.apply();
                 }
                 break;
-            case 5:
+            case 8:
                 timeshift = !timeshift;
                 if (!timeshift) {
                     resumePlayback();
                 }
                 break;
-            case 6:
+            case 9: {
+                boolean on = !autoBoot();
                 getSharedPreferences(PREF, MODE_PRIVATE).edit()
-                        .putBoolean("autoBoot", !autoBoot()).apply();
+                        .putBoolean("autoBoot", on).apply();
+                // Android 10 以后开机后台拉界面必须有「显示在其他应用上层」，没有就当场引导
+                if (on && !android.provider.Settings.canDrawOverlays(this)) {
+                    showHint("开机自启需要「显示在其他应用上层」权限，正在打开设置");
+                    try {
+                        Intent ov = new Intent(
+                                android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                android.net.Uri.parse("package:" + getPackageName()));
+                        startActivity(ov);
+                    } catch (Throwable t) {
+                        showHint("请在系统设置里给本应用打开「显示在其他应用上层」");
+                    }
+                }
                 break;
-            case 7:
-                confirmClearData();
-                return;
+            }
+            case 10:
+                // 语音识别只用两种：夏杰（云端） / 本地（离线）
+                voiceBySharjeck = !voiceBySharjeck;
+                if (voiceBySharjeck) {
+                    // 切夏杰：本地引擎整个退出——停录音、放模型、撤掉那条「正在准备语音引擎…」
+                    voiceCmd = true;
+                    autoMic = false;
+                    asrKeyword = false;
+                    asrHighAcc = false;
+                    MicRoute.setEnabled(false);
+                    hideHint();
+                    if (asr != null) {
+                        try {
+                            asr.shutdown();
+                        } catch (Throwable ignored) {
+                        }
+                        asr = null;
+                    }
+                    setAsrState("已交给夏杰");
+                    showHint("语音已切到夏杰（云端识别）");
+                } else {
+                    voiceCmd = true;
+                    autoMic = true;
+                    if (!bridgeInstalled()) {
+                        showHint("本地语音需要语音麦桥，未安装时语音键不生效");
+                    } else {
+                        showHint("语音已切到本地识别，正在加载模型");
+                        pushBridgeState();
+                    }
+                    new Thread(new Runnable() {
+                        @Override
+                        public void run() {
+                            SenseAsr.warmup(MainActivity.this);
+                            runOnUiThread(new Runnable() {
+                                @Override
+                                public void run() {
+                                    if (!localAsrNeeded()) {
+                                        return;
+                                    }
+                                    MicRoute.setEnabled(true);
+                                    initOfflineAsr();
+                                }
+                            });
+                        }
+                    }).start();
+                }
+                break;
+            case 11:
+                webOfficial = !webOfficial;
+                showHint(webOfficial ? "网页档将优先走电视台官网直播页" : "网页档改为直接播线路地址");
+                if (current != null && (engine == 3 || autoLevel >= 3)) {
+                    play(current, true);
+                }
+                break;
             default:
                 return;
         }
@@ -3539,6 +6102,18 @@ public class MainActivity extends AppCompatActivity implements MenuOverlay.Host 
             if (firstFrameShown) {
                 return;
             }
+            // 0) 现在播的是源列表第 0 条（官网直播页）：超时了就先往下走 m3u，
+            //    不要在这里直接换引擎——官网页面慢是常态，m3u 往往几秒就有画面
+            if (useOfficial) {
+                if (tryAltOfficialPage("超时没画面")) {
+                    return;   // 换另一套官网页再等一轮
+                }
+                useOfficial = false;
+                markWebFail(true);   // 记下来：这台官网页在盒子上放不出来，下次别再先等它
+                showHint("官网直播页没出画面，换到线路 1");
+                play(current, true);
+                return;
+            }
             // 1) 这个台还有没试过的线路，往下一条走
             int next = nextBestSource();
             if (next < 0 && addProbeLines()) {
@@ -3576,10 +6151,14 @@ public class MainActivity extends AppCompatActivity implements MenuOverlay.Host 
         // 麦克风权限必须最先查：以前离线引擎分支直接在权限检查之前 return，
         // 没授权时 Vosk 起不来，错误只写进设置页，屏幕上一点反应都没有
         if (!hasMic()) {
+            android.util.Log.i("VOICEHOLD", "语音没启动：没有麦克风权限");
             requestMicIfNeeded();
             showHint("语音换台需要麦克风权限，请允许后重按语音键");
             return;
         }
+        android.util.Log.i("VOICEHOLD", "语音启动：ready=" + (asr != null && asr.isReady())
+                + " loading=" + (asr != null && asr.isLoading())
+                + " err=" + (asr == null ? "null" : asr.getLastError()));
         // 优先走内置离线引擎，不依赖系统语音服务
         if (asr != null && asr.isReady()) {
             // 说话时先把电视声音压低：喇叭声被麦克风收进去，是识别跑偏的最大来源
@@ -3737,12 +6316,17 @@ public class MainActivity extends AppCompatActivity implements MenuOverlay.Host 
         List<Channel> list = adapter.getData();
         switch (cmd.type) {
             case VoiceCommand.CHANNEL:
+                syncSidebarTo(cmd.channel);
                 play(cmd.channel, false);
                 showSwitchCard(cmd.channel.name);
                 break;
             case VoiceCommand.INDEX:
-                if (cmd.index >= 0 && cmd.index < list.size()) {
-                    play(list.get(cmd.index), false);
+                // cmd.index 是全局台号（1 起），和数字键、列表序号一致
+                Channel byNo = findByNumber(cmd.index);
+                if (byNo != null) {
+                    syncSidebarTo(byNo);
+                    play(byNo, false);
+                    showSwitchCard(byNo.name);
                 }
                 break;
             case VoiceCommand.NEXT:
@@ -3797,20 +6381,869 @@ public class MainActivity extends AppCompatActivity implements MenuOverlay.Host 
 
     /** 短暂提示，3 秒后自动消失，不常驻 */
     private void showHint(String msg) {
+        if (hintSticky) {
+            return;   // 「连接中」这种常驻提示优先，别被一句普通提示顶掉
+        }
         voiceHint.setText(msg);
         voiceHint.setVisibility(View.VISIBLE);
         ui.removeCallbacks(hideHintTask);
         ui.postDelayed(hideHintTask, 3000);
     }
 
+    /** 常驻提示：一直挂着，直到调用方自己收掉（网页档"连接中"就用这个） */
+    private boolean hintSticky;
+
+    private void showHintSticky(String msg) {
+        hintSticky = true;
+        voiceHint.setText(msg);
+        voiceHint.setVisibility(View.VISIBLE);
+        ui.removeCallbacks(hideHintTask);
+    }
+
+    private void hideHintSticky() {
+        // 每个引擎的「真出第一帧」都会走到这里，顺手把左下角那行源标记刷新出来。
+        // 放在 hintSticky 的判断之前：后台静默重连成功后并没有挂过 sticky 提示，
+        // 但源可能已经换了一条，这行字得跟着变
+        if (firstFrameShown) {
+            updateSrcTag();
+        }
+        if (!hintSticky) {
+            return;
+        }
+        hintSticky = false;
+        ui.removeCallbacks(hideHintTask);
+        voiceHint.setVisibility(View.GONE);
+    }
+
+    /**
+     * 这个台现在该开哪套官网页。
+     * 首选央视频（「我的電視·一」里叫乙，实测能播），它不行才换央视网（甲）。
+     */
+    private String pickPage(String name) {
+        String u = pageUrlAt(name, webPageSlot);
+        if (u != null) {
+            return u;
+        }
+        return WebSource.pageFor(name);
+    }
+
+    /**
+     * 官网页播不出来时，先别急着掉到 m3u：央视每台都挂着两套官网页，
+     * 换另一套再试一次（用户说的「甲看不了、乙可以」就是这个）。
+     * 换过了还不行才按原来的阶梯往下走。
+     */
+    private boolean tryAltOfficialPage(String why) {
+        if (current == null || !useOfficial || webAltUsed) {
+            return false;
+        }
+        String alt = WebSource.altPageFor(current.name);
+        if (alt == null) {
+            return false;
+        }
+        webAltUsed = true;
+        webPageSlot = 1;   // 换到备选那套；左右键之后可以从这里继续往下翻
+        webPageFailed = false;
+        webPageFailedFor = null;
+        webPlaying = false;
+        firstFrameShown = false;
+        android.util.Log.i("PLAY", "官网这套不行（" + why + "），换另一套官网页：" + alt);
+        showHint("官网页这套播不了，换官网另一套…");
+        play(current, true);
+        return true;
+    }
+
+    /**
+     * 左下角常驻一行：当前这条画面是哪条源给的。
+     * 编号和自动降级顺序一致 —— 0 = 官网直播页，1..N = 源里的 m3u。
+     */
+    private void updateSrcTag() {
+        if (srcTag == null) {
+            return;
+        }
+        if (!firstFrameShown) {
+            srcTag.setVisibility(View.GONE);
+            return;
+        }
+        int total = srcList == null ? 0 : srcList.size();
+        String text;
+        if (useOfficial) {
+            int pages = pageCount(current == null ? null : current.name);
+            text = pages > 1 ? "当前：官网网页 " + (webPageSlot + 1) + "/" + pages : "当前：官网网页";
+        } else if (total > 1) {
+            text = "当前：直播源 " + (srcIndex + 1) + "/" + total;
+        } else {
+            text = "当前：直播源";
+        }
+        // 第二行带上当前实际在跑的解码引擎，源和后端解码能一眼对上
+        text = text + "\n解码：" + engineNowLabel();
+        srcTag.setText(text);
+        // 显示几秒就自动淡出，别一直压在画面上挡台标水印；换线路时会重新提示一次
+        srcTag.animate().cancel();
+        srcTag.setAlpha(0.88f);
+        srcTag.setVisibility(View.VISIBLE);
+        ui.removeCallbacks(hideSrcTagTask);
+        ui.postDelayed(hideSrcTagTask, SRC_TAG_MS);
+        android.util.Log.i("PLAY", "源标记：" + text);
+    }
+
+    /**
+     * 这台频道的官网页失败过几次。持久化记着：换台、重启 App 都不会忘。
+     * 用它来决定「下次还要不要先播官网页」，以及官网页在盒子上是不是根本放不出来。
+     */
+    /**
+     * 记住这个台能播的官网页是第几套（设置页有独立开关，默认开）。
+     * 只记「哪一套能出画面」，不改 webFailCount：那个管的是"这台官网页整体还要不要试"。
+     */
+    private void rememberWebSlot() {
+        if (!webSlotMem || current == null || current.name == null || !useOfficial) {
+            return;
+        }
+        getSharedPreferences(PREF, MODE_PRIVATE).edit()
+                .putInt("webslot_" + current.name, webPageSlot).apply();
+        if (webPageSlot > 0) {
+            android.util.Log.i("PLAY", "记住 " + current.name + " 的官网页 → 第 "
+                    + (webPageSlot + 1) + " 套");
+        }
+    }
+
+    private int webFailCount(String name) {
+        if (name == null) {
+            return 0;
+        }
+        return getSharedPreferences(PREF, MODE_PRIVATE).getInt("webfail_" + name, 0);
+    }
+
+    /** 官网页失败后的冷静期：这段时间内换台不再先开官网页，省得每回都对着黑屏等 */
+    private static final long WEBFAIL_COOL_MS = 10 * 60 * 1000L;
+
+    /**
+     * 这台官网页是不是还在冷静期里（失败过、且离上次失败不到 10 分钟）。
+     * 时间到了自动失效：重启也不用清，坏台只是每 10 分钟再试一次。
+     */
+    private boolean webFailCooling(String name) {
+        if (name == null) {
+            return false;
+        }
+        SharedPreferences sp = getSharedPreferences(PREF, MODE_PRIVATE);
+        if (sp.getInt("webfail_" + name, 0) < 1) {
+            return false;
+        }
+        long ts = sp.getLong("webfailts_" + name, 0L);
+        if (ts <= 0L) {
+            return false;   // 老版本只记了次数、没记时间：当成早已过期，重新试一次
+        }
+        return System.currentTimeMillis() - ts < WEBFAIL_COOL_MS;
+    }
+
+    /** 距离上次失败几分钟，只给日志用 */
+    private long webFailMinutes(String name) {
+        long ts = getSharedPreferences(PREF, MODE_PRIVATE).getLong("webfailts_" + name, 0L);
+        if (ts <= 0L) {
+            return 0;
+        }
+        return Math.max(0, (System.currentTimeMillis() - ts) / 60000L);
+    }
+
+    /**
+     * 台标核对：官网页出画面后，看它自己标的台名是不是我们要的那个台。
+     * 央视频遇到无效频道号会退回首页，首页的推荐位照样在播（多数时候是央视一套），
+     * 时间轴在走、readyState=4，只看"有没有画面"根本发现不了播错了台。
+     * 规则刻意宽松：页面没标台名就不判，标了且明确是别的台才切走。
+     */
+    private void judgeWebIdentity(String ident) {
+        if (!webPageMode || current == null || current.name == null || ident == null) {
+            return;
+        }
+        String name = current.name.replace(" ", "").replace("　", "");
+
+        // 0) 先核对页面地址里的频道号。央视频把无效频道号退回首页时，pid 会丢或换成别台的，
+        //    这比 DOM 里找台名更早、更硬，也不依赖各家页面的结构
+        String url = ident;
+        String title = "";
+        String[] seg = ident.split(" \\|\\| ", 4);
+        if (seg.length >= 2) {
+            url = seg[0];
+            title = seg[1];
+        }
+        if (url.contains("yangshipin.cn")) {
+            String gotPid = null;
+            int pd = url.indexOf("pid=");
+            if (pd >= 0) {
+                int pe = pd + 4;
+                while (pe < url.length() && Character.isDigit(url.charAt(pe))) {
+                    pe++;
+                }
+                if (pe > pd + 4) {
+                    gotPid = url.substring(pd + 4, pe);
+                }
+            }
+            String wantPage = WebSource.pageFor(current.name);
+            String wantPid = null;
+            if (wantPage != null && wantPage.contains("yangshipin.cn") && wantPage.contains("pid=")) {
+                wantPid = wantPage.substring(wantPage.indexOf("pid=") + 4);
+                int amp = wantPid.indexOf('&');
+                if (amp > 0) {
+                    wantPid = wantPid.substring(0, amp);
+                }
+            }
+            if (wantPid != null && !wantPid.equals(gotPid)) {
+                bailWebPage("官网页面跳到了别的频道（pid "
+                        + (gotPid == null ? "丢失" : gotPid) + "，应为 " + wantPid + "）");
+                return;
+            }
+        }
+
+        String label = "";
+        int k = ident.indexOf("NAME:");
+        if (k >= 0) {
+            int e = ident.indexOf(" || ", k);
+            label = e > k ? ident.substring(k + 5, e) : ident.substring(k + 5);
+        }
+        if (label.trim().isEmpty()) {
+            // 页面没单独标台名时，退一步看 <title>：央视网那套的标题里就带「CCTV-3 综艺」
+            label = title;
+        }
+        if (label.trim().isEmpty()) {
+            return;   // 什么标识都没有，无从核对，别误杀
+        }
+        boolean cctv = name.toUpperCase().contains("CCTV");
+        int wantNum = -1;
+        String wantPrefix = null;
+        if (cctv) {
+            java.util.regex.Matcher m = java.util.regex.Pattern
+                    .compile("CCTV[\\s\\-_]*?(\\d{1,2})").matcher(name.toUpperCase());
+            if (m.find()) {
+                wantNum = Integer.parseInt(m.group(1));
+            }
+        } else if (name.length() >= 2) {
+            wantPrefix = name.substring(0, 2);
+        }
+        boolean matched = false;
+        String other = null;
+        for (String part : label.split("/")) {
+            String p = part.trim();
+            if (p.isEmpty()) {
+                continue;
+            }
+            String up = p.toUpperCase();
+            if (cctv && wantNum > 0) {
+                java.util.regex.Matcher m = java.util.regex.Pattern
+                        .compile("CCTV[\\s\\-_]*?(\\d{1,2})").matcher(up);
+                if (m.find()) {
+                    if (Integer.parseInt(m.group(1)) == wantNum) {
+                        matched = true;
+                    } else if (other == null) {
+                        other = p;
+                    }
+                }
+            } else if (wantPrefix != null && up.contains("卫视")) {
+                if (up.contains(wantPrefix.toUpperCase())) {
+                    matched = true;
+                } else if (other == null) {
+                    other = p;
+                }
+            }
+        }
+        if (matched || other == null) {
+            return;
+        }
+        bailWebPage("官网页面播的是 " + other + "，不是 " + current.name);
+    }
+
+    /** 官网页确认播错台：记一次失败、退回本地线路，并提示原因 */
+    private void bailWebPage(String why) {
+        if (current == null) {
+            return;
+        }
+        android.util.Log.i("PLAY", "官网页台标不符：" + current.name + " → " + why + " → 换线路");
+        showHint(why + "，换线路");
+        webPageMode = false;
+        webPageFailed = true;
+        webPageFailedFor = current.name;
+        markWebFail(true);
+        useOfficial = false;
+        play(current, true);
+    }
+
+    private void markWebFail(boolean bad) {        if (current == null || current.name == null) {
+            return;
+        }
+        android.content.SharedPreferences sp = getSharedPreferences(PREF, MODE_PRIVATE);
+        int n = sp.getInt("webfail_" + current.name, 0);
+        n = bad ? Math.min(n + 1, 5) : 0;
+        SharedPreferences.Editor e = sp.edit().putInt("webfail_" + current.name, n);
+        if (bad) {
+            // 记时间点：冷静期按「离上次失败多久」算，时间一到自动重试
+            e.putLong("webfailts_" + current.name, System.currentTimeMillis());
+        } else {
+            e.remove("webfailts_" + current.name);
+        }
+        e.apply();
+        android.util.Log.i("PLAY", "官网页" + (bad ? "失败记一次" : "成功，计数清零")
+                + " " + current.name + " = " + n);
+    }
+
     /* ---------------- 按键 ---------------- */
+
+    /**
+     * 这台盒子（ZTE W152D）的遥控器没有独立的语音键码：
+     * 实测按住语音键，系统层收到的是 KEYCODE_DPAD_CENTER 加持续递增的 repeatCount
+     * （deviceId=4 / source=0x301，就是遥控器本身），而盒子自带的语音服务
+     * （XIRI_driver 的 com.zte.eventreceiver.IEventReceiver）根本没起来，
+     * 所以谁来都叫不出语音。
+     * 于是由 App 自己接管：播放界面上按住「确定」超过约 150ms 就当语音键用。
+     * 只拦播放界面，频道列表/设置菜单里的长按连点不受影响。
+     */
+    private boolean voiceHoldFired = false;
+    /** 语音键这一轮是不是还按着：这类遥控器会一路连发，只认第一下 */
+    private boolean voiceKeyHeld = false;
+    /** 按住「确定」多久算语音键：250ms。太短会把正常短按吃掉 */
+    private static final long VOICE_HOLD_MS = 250;
+
+    private final Runnable voiceHoldTask = new Runnable() {
+        @Override
+        public void run() {
+            if (!canTakeVoiceHold()) {
+                return;
+            }
+            voiceHoldFired = true;
+            android.util.Log.i("VOICEHOLD", "按住确定 " + VOICE_HOLD_MS + "ms → 触发语音");
+            startVoiceEntry();
+        }
+    };
+
+    /**
+     * 所有语音入口（语音键 2054、长按确定、界面语音按钮、系统助手广播）都从这里进。
+     *
+     * 优先级：本地整句识别（SenseVoice）→ 借夏杰转文字 → 本地 KWS。
+     * 本地整句识别最稳，因为不依赖夏杰的语义判断，也不用联网；模型没装时才退到夏杰。
+     */
+    private boolean voiceEntryActive = false;
+
+    private void startVoiceEntry() {
+        if (voiceEntryActive || SenseAsr.isRunning()) {
+            return;
+        }
+        // 关键词模式优先：v17.1 用的就是这套 5MB 关键词模型，
+        // 不是把话转成文字再猜，而是直接拿声音去撞台名词表，喊台名几乎不会错
+        if (asrKeyword && asr != null && asr.isReady()) {
+            voiceEntryActive = true;
+            voiceDone = false;
+            duckForVoice(true);
+            asr.listen();
+            ui.removeCallbacks(unduckTask);
+            ui.postDelayed(unduckTask, 15000);
+            return;
+        }
+        if (asrKeyword && asr != null && asr.isLoading()) {
+            toast("语音引擎准备中，稍等几秒再按");
+            return;
+        }
+        if (SenseAsr.installed(this)) {
+            voiceEntryActive = true;
+            showHint("请说频道名…");
+            android.util.Log.i("SENSE", "走本地整句识别");
+            SenseAsr.start(this, new SenseAsr.Callback() {
+                @Override
+                public void onText(final String text) {
+                    runOnUiThread(new Runnable() {
+                        @Override
+                        public void run() {
+                            voiceEntryActive = false;
+                            if (text == null) {
+                                showHint("没听清，再说一次");
+                                return;
+                            }
+                            switchByVoiceText(text);
+                        }
+                    });
+                }
+            });
+            return;
+        }
+        android.util.Log.i("SENSE", "没装模型，退回借夏杰转文字");
+        startRemoteVoice();
+    }
+
+    /**
+     * 走夏杰的识别能力拿文本，再自己匹配台名。
+     * 识别不出来就退回本地 KWS 引擎，两头都堵也不至于没反应。
+     */
+    private void startRemoteVoice() {
+        showHint("请说频道名…");
+        SharjeckAsr.start(this, new SharjeckAsr.Callback() {
+            @Override
+            public void onText(final String text) {
+                runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (text == null) {
+                            android.util.Log.i("VOICEHOLD", "夏杰没转出文字，回退本地识别");
+                            startVoice();
+                            return;
+                        }
+                        android.util.Log.i("VOICEHOLD", "夏杰转文字=" + text);
+                        switchByVoiceText(text);
+                    }
+                });
+            }
+        });
+    }
+
+    /** 把识别出来的一句话当台名去匹配，找不到再逐步放宽 */
+    private void switchByVoiceText(String raw) {
+        String text = raw == null ? "" : raw.trim();
+        // 识别结果常带句号、逗号、空格，先清掉
+        text = text.replaceAll("[\\s。，、！？,.!?；;：:]", "");
+        if (text.isEmpty()) {
+            showHint("没听清，再说一次");
+            return;
+        }
+        if (all == null || all.isEmpty()) {
+            pendingName = text;
+            return;
+        }
+        Channel c = findByName(all, text);
+        if (c != null) {
+            // 先把侧栏同步到这个台，再按正常换台的姿势播（底部出频道条）
+            syncSidebarTo(c);
+            play(c, false);
+            return;
+        }
+        showHint("没找到频道：" + text);
+    }
+
+    /**
+     * 语音点台后把左侧栏挪到那个台所在的分组，并把列表滚到位。
+     * 不这么做的话，列表还停在老分组的频道上，随后的上下键会按老索引算，
+     * 一按就跳到离当前台很远的台。
+     */
+    private void syncSidebarTo(Channel c) {
+        if (c == null || adapter == null) {
+            return;
+        }
+        String g = (c.group == null || c.group.isEmpty()) ? null : c.group;
+        if (g != null && !g.equals(currentGroup)) {
+            currentGroup = g;
+            if (groupAdapter != null) {
+                for (int i = 0; i < groupAdapter.getItemCount(); i++) {
+                    if (g.equals(groupAdapter.groupAt(i))) {
+                        groupAdapter.select(i);
+                        break;
+                    }
+                }
+            }
+            filterChannels();
+            android.util.Log.i("PLAY", "语音换台同步分组 → " + g
+                    + "（" + adapter.getData().size() + " 台）");
+        }
+        List<Channel> data = adapter.getData();
+        int idx = data.indexOf(c);
+        if (idx < 0 && c.name != null) {
+            for (int i = 0; i < data.size(); i++) {
+                if (c.name.equals(data.get(i).name)) {
+                    idx = i;
+                    break;
+                }
+            }
+        }
+        adapter.setPlaying(c);
+        if (idx >= 0) {
+            listView.scrollToPosition(idx);
+        }
+    }
+
+    private boolean canTakeVoiceHold() {
+        // 偏好里关掉「语音换台」就彻底不接管语音键，让它留给别的应用
+        if (!voiceCmd) {
+            return false;
+        }
+        // 夏杰语音在且已对接时，语音键整个让给它：
+        // 它是云端识别，比内置模型准；而且两边同时抢麦会互相干扰、屏幕上还会弹两个提示。
+        if (voiceBySharjeck && sharjeckUsable()) {
+            return false;
+        }
+        // 菜单开着、或者正在搜索框里打字时不接管；其它时候（包括频道列表开着）都算语音键
+        if (menu != null && menu.isShowing()) {
+            return false;
+        }
+        if (searchBox != null && searchBox.hasFocus()) {
+            return false;
+        }
+        return true;
+    }
+
+        /** 夏杰语音（com.peasun.aispeech）是否装了且对接服务在，用作语音键归属判断 */
+    private boolean sharjeckUsable() {
+        if (sharjeckOk != null) {
+            return sharjeckOk;
+        }
+        boolean ok = false;
+        try {
+            getPackageManager().getServiceInfo(
+                    new android.content.ComponentName("com.peasun.aispeech",
+                            "com.peasun.aispeech.aiopen.AIOpenService"), 0);
+            ok = true;
+        } catch (Throwable ignored) {
+        }
+        sharjeckOk = ok;
+        android.util.Log.i("VOICEHOLD", "夏杰可用=" + ok);
+        return ok;
+    }
+
+    private Boolean sharjeckOk = null;
+
+    /** 语音麦桥（包名 com.peasun.aispeechgl）是否已安装 */
+    private Boolean bridgeOk = null;
+
+    /** 语音键是不是整个交给夏杰了：交给夏杰时本地引擎（含关键词引擎）一律不起 */
+    private boolean sharjeckHandlesVoice() {
+        if (asrKeyword) {
+            return false;
+        }
+        return voiceCmd && voiceBySharjeck && sharjeckUsable();
+    }
+
+    /** 本机离线识别到底还要不要：语音键交给夏杰且夏杰可用时就不需要 */
+    private boolean localAsrNeeded() {
+        return !sharjeckHandlesVoice();
+    }
+
+    private boolean bridgeInstalled() {
+        if (bridgeOk != null) {
+            return bridgeOk;
+        }
+        boolean ok = false;
+        try {
+            getPackageManager().getPackageInfo("com.peasun.aispeechgl", 0);
+            ok = true;
+        } catch (Throwable ignored) {
+        }
+        bridgeOk = ok;
+        return ok;
+    }
+
+    /** 把「语音麦桥」总开关状态推给它，让它停用/启用转发 */
+    private void pushBridgeState() {
+        if (!bridgeInstalled()) {
+            return;
+        }
+        try {
+            Intent b = new Intent();
+            // 显式点名拉起桥进程：广播在桥没运行时收不到，这条一定能到
+            b.setClassName("com.peasun.aispeechgl",
+                    "com.peasun.aispeech.aimic.AIMicService");
+            b.putExtra("bridge_enabled", voiceBridge);
+            try {
+                startService(b);
+            } catch (Throwable t) {
+                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                    startForegroundService(b);
+                } else {
+                    throw t;
+                }
+            }
+            android.util.Log.i("VOICEHOLD", "推送语音麦桥开关 on=" + voiceBridge);
+        } catch (Throwable t) {
+            android.util.Log.i("VOICEHOLD", "推送语音麦桥开关失败：" + t);
+        }
+    }
+
+    /**
+     * 遥控器「语音键」的真实 keyCode：
+     * 盒子原装遥控器实测是 2054；
+     * 电脑上插 USB 接收器的蓝牙/2.4G 遥控器（罗技款那类）在安卓侧送来的是 KEYCODE_F5。
+     */
+    private static final int[] VOICE_KEYCODES = {2054, KeyEvent.KEYCODE_F5};
+
+    private static boolean isVoiceKeyCode(int code) {
+        for (int c : VOICE_KEYCODES) {
+            if (c == code) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean handleVoiceHoldKey(KeyEvent event) {
+        int code = event.getKeyCode();
+        // 语音键：按下就开录，抬起收工
+        if (isVoiceKeyCode(code)) {
+            if (event.getAction() == KeyEvent.ACTION_DOWN) {
+                // 这类遥控器按住会一路连发（第一条 repeat 就可能不是 0），
+                // 所以只认「这一轮按下的第一下」，后面的连发全忽略
+                if (voiceKeyHeld) {
+                    return true;
+                }
+                voiceKeyHeld = true;
+                android.util.Log.i("VOICEHOLD", "语音键(" + code + ") 按下 repeat=" + event.getRepeatCount()
+                        + " 可进入=" + canTakeVoiceHold());
+                if (canTakeVoiceHold()) {
+                    startVoiceEntry();
+                }
+                return true;
+            }
+            if (event.getAction() == KeyEvent.ACTION_UP) {
+                if (voiceKeyHeld) {
+                    android.util.Log.i("VOICEHOLD", "语音键(" + code + ") 抬起");
+                }
+                voiceKeyHeld = false;
+                return true;
+            }
+            return false;
+        }
+        if (code != KeyEvent.KEYCODE_DPAD_CENTER && code != KeyEvent.KEYCODE_ENTER) {
+            return false;
+        }
+        if (event.getAction() == KeyEvent.ACTION_UP) {
+            ui.removeCallbacks(voiceHoldTask);
+            boolean fired = voiceHoldFired;
+            voiceHoldFired = false;
+            return fired;
+        }
+        if (event.getAction() != KeyEvent.ACTION_DOWN) {
+            return false;
+        }
+        if (event.getRepeatCount() == 0) {
+            // 按下先不打，等 250ms：没松手才是语音键，松了就按普通「确定」处理
+            ui.removeCallbacks(voiceHoldTask);
+            if (canTakeVoiceHold()) {
+                ui.postDelayed(voiceHoldTask, VOICE_HOLD_MS);
+            }
+            return false;
+        }
+        // 有的遥控器不发长按定时、只连续发 repeat，这里再兜一道：
+        // 连发到第 3 次（约 150ms）就认定是语音键
+        if (event.getRepeatCount() >= 3 && canTakeVoiceHold()) {
+            ui.removeCallbacks(voiceHoldTask);
+            if (!voiceHoldFired) {
+                voiceHoldFired = true;
+                android.util.Log.i("VOICEHOLD", "长按连发 repeat=" + event.getRepeatCount() + " → 触发语音");
+                startVoice();
+            }
+            return true;
+        }
+        // 已经在长按状态：语音已经叫起来了就把连发全吞掉，别让列表跟着乱跳
+        return voiceHoldFired;
+    }
+
+    /**
+     * 所有按键进 Activity 前先记一笔：电视盒子的语音键经常在系统层就被别人吃掉，
+     * 有这行日志就能确定“按键到底有没有到 App”，排查遥控器问题全靠它
+     */
+    @Override
+    public boolean dispatchKeyEvent(KeyEvent event) {
+        try {
+            android.util.Log.i("KEYIN", KeyEvent.keyCodeToString(event.getKeyCode())
+                    + " action=" + event.getAction() + " repeat=" + event.getRepeatCount()
+                    + " scan=" + event.getScanCode() + " src=" + event.getSource());
+        } catch (Throwable ignored) {
+        }
+        if (handleVoiceHoldKey(event)) {
+            return true;
+        }
+        return super.dispatchKeyEvent(event);
+    }
+
+    /**
+     * 侧栏里按住上下键的连走。
+     * 实测这台盒子的遥控器按住时，系统每 160ms 左右补一次「按下-抬起」（抬起 1~2ms 就到），
+     * 所以每次按下都往前走一格就够了；万一某个方向只有一下、后面又不动，再用定时器补。
+     * 定时器只在「按下之后 260ms 还没来下一发」时才接管，防止和按键叠成两倍速。
+     */
+    private int navStep = 0;
+    private long navLastDownAt = 0;
+    private static final long NAV_TAP_GAP = 800;
+    private static final int NAV_REPEAT_MS = 200;
+    private static final int NAV_FILL_DELAY = 260;
+    private static final long NAV_STOP_MS = 320;
+    private final Runnable navRepeat = new Runnable() {
+        @Override
+        public void run() {
+            if (navStep == 0) {
+                return;
+            }
+            if (!focusInNavZone()) {   // 焦点跑到顶栏去了，立刻停手
+                navStep = 0;
+                return;
+            }
+            doSidebarStep(navStep);
+            ui.postDelayed(this, NAV_REPEAT_MS);
+        }
+    };
+    /** 焦点离开列表/分组栏时把连走的定时器全停掉 */
+    private void stopNav() {
+        navStep = 0;
+        rawDir = 0;
+        ui.removeCallbacks(navRepeat);
+        ui.removeCallbacks(navStop);
+    }
+
+    private final Runnable navStop = new Runnable() {
+        @Override
+        public void run() {
+            navStep = 0;
+            ui.removeCallbacks(navRepeat);
+        }
+    };
+
+    /* ---------------- 遥控器长按直读 ---------------- */
+
+    /**
+     * 盒子的系统把遥控器的长按压成一次瞬时点击（按住 4 秒，App 只收到 30~60ms 的按下+抬起），
+     * 所以靠按键事件永远分不出「点一下」和「按住」。这里直接读输入设备节点：
+     * 收到 KEY_DOWN(108)/KEY_UP(103) 的按下值就开始计时，按住超过 360ms 就当长按，
+     * 每 150ms 走一格；松开（value=0）立刻停。
+     * 需要 /dev/input/event* 对 App 可读（盒子已 chmod 666，SELinux 是 Permissive）。
+     */
+    private int rawDir = 0;
+    private long rawLastDownAt = 0;
+    private final Runnable rawRepeat = new Runnable() {
+        @Override
+        public void run() {
+            if (rawDir == 0) {
+                return;
+            }
+            if (sidebar != null && sidebar.getVisibility() == View.VISIBLE) {
+                if (!focusInNavZone()) {   // 光标在齿轮/麦克风/搜索框上时别抢方向键
+                    rawDir = 0;
+                    return;
+                }
+                doSidebarStep(rawDir);
+                ui.postDelayed(this, 200);
+            } else if (menu == null || !menu.isShowing()) {
+                // 侧栏收起时：按住就是连着换台，换台要解码，节奏放慢一点免得卡死
+                step(rawDir);
+                ui.postDelayed(this, 700);
+            } else {
+                rawDir = 0;
+            }
+        }
+    };
+
+    private void startKeyWatch() {
+        String[] nodes = {"/dev/input/event6", "/dev/input/event5", "/dev/input/event4"};
+        for (final String node : nodes) {
+            Thread t = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    watchNode(node);
+                }
+            }, "watch" + node.substring(node.length() - 1));
+            t.setDaemon(true);
+            t.start();
+        }
+    }
+
+    private void watchNode(String node) {
+        java.io.FileInputStream in = null;
+        try {
+            in = new java.io.FileInputStream(node);
+            android.util.Log.i("RAWKEY", "已打开 " + node);
+            // 这台盒子是 32 位 userspace（armeabi-v7a），struct input_event 是 16 字节：
+            // timeval(4+4) + type(2) + code(2) + value(4)。64 位才是 24 字节
+            boolean is64 = android.os.Process.is64Bit();
+            final int sz = is64 ? 24 : 16;
+            final int tOff = is64 ? 16 : 8;
+            final int cOff = is64 ? 18 : 10;
+            final int vOff = is64 ? 20 : 12;
+            byte[] buf = new byte[sz];
+            while (true) {
+                int n = in.read(buf);
+                if (n <= 0) {
+                    android.util.Log.w("RAWKEY", node + " read 返回 " + n);
+                    break;
+                }
+                if (n < sz) {
+                    continue;
+                }
+                int type = (buf[tOff] & 0xff) | (buf[tOff + 1] & 0xff) << 8;
+                if (type != 1) {          // 只要 EV_KEY
+                    continue;
+                }
+                int code = (buf[cOff] & 0xff) | (buf[cOff + 1] & 0xff) << 8;
+                int value = (buf[vOff] & 0xff) | (buf[vOff + 1] & 0xff) << 8
+                        | (buf[vOff + 2] & 0xff) << 16 | (buf[vOff + 3] & 0xff) << 24;
+                if (code != 108 && code != 103) {
+                    continue;
+                }
+                android.util.Log.i("RAWKEY", node + " code=" + code + " value=" + value);
+                if (value == 1) {
+                    onRawPress(code == 108 ? 1 : -1);
+                } else if (value == 0) {
+                    onRawRelease();
+                }
+            }
+        } catch (Throwable e) {
+            android.util.Log.w("RAWKEY", "读不了 " + node + "：" + e);
+        } finally {
+            try {
+                if (in != null) {
+                    in.close();
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private void onRawPress(final int dir) {
+        long now = android.os.SystemClock.uptimeMillis();
+        if (now - rawLastDownAt < 60) {       // 同一个键可能被多个节点重复报，去个重
+            return;
+        }
+        rawLastDownAt = now;
+        rawDir = dir;
+        ui.removeCallbacks(rawRepeat);
+        ui.postDelayed(rawRepeat, 360);
+        android.util.Log.i("RAWKEY", "按下 " + (dir > 0 ? "下" : "上"));
+    }
+
+    private void onRawRelease() {
+        if (rawDir != 0) {
+            android.util.Log.i("RAWKEY", "抬起");
+        }
+        rawDir = 0;
+        ui.removeCallbacks(rawRepeat);
+    }
+
+    /** 光标现在在不在「分组栏 / 频道列表」这一块（在设置齿轮、麦克风、搜索框上就不算，别抢人家的方向键） */
+    private boolean focusInNavZone() {
+        return (groupView != null && groupView.hasFocus())
+                || (listView != null && listView.hasFocus());
+    }
+
+    /** 侧栏里上下走一格（到头回绕）：光标在分组栏就走分组，在频道列表就走频道 */
+    private void doSidebarStep(int dir) {
+        if (searchBox != null && searchBox.hasFocus()) {
+            return;
+        }
+        if (!focusInNavZone()) {
+            return;
+        }
+        if (groupView != null && groupView.hasFocus() && groupAdapter != null) {
+            android.util.Log.i("NAV", "step " + dir + " group, moved=" + groupAdapter.moveFocus(dir));
+        } else if (adapter != null) {
+            android.util.Log.i("NAV", "step " + dir + " list, moved=" + adapter.moveFocus(dir));
+        } else {
+            android.util.Log.i("NAV", "step " + dir + " no target");
+        }
+        scheduleSidebarHide();
+    }
+
+    /** 抬起先别急着停：真按住时抬起是紧接着按下到的，等 550ms 没有新按下才收手 */
+    @Override
+    public boolean onKeyUp(int keyCode, KeyEvent event) {
+        if (keyCode == KeyEvent.KEYCODE_DPAD_UP || keyCode == KeyEvent.KEYCODE_DPAD_DOWN) {
+            if (navStep != 0) {
+                ui.removeCallbacks(navStop);
+                ui.postDelayed(navStop, NAV_STOP_MS);
+            }
+        }
+        return super.onKeyUp(keyCode, event);
+    }
 
     @Override
     public boolean onKeyDown(int keyCode, KeyEvent event) {
-        if (debugInput) {
-            // 滚轮在有些模拟器里会被翻成方向键/翻页键，这里把真实按键码摆出来
-            showHint("按键 " + keyCode + " " + KeyEvent.keyCodeToString(keyCode));
-        }
         // 频道菜单开着时，任何操作都重新计时，别让它在你挑台时消失
         if (menu == null || !menu.isShowing()) {
             if (sidebar != null && sidebar.getVisibility() == View.VISIBLE
@@ -3862,6 +7295,25 @@ public class MainActivity extends AppCompatActivity implements MenuOverlay.Host 
                     return super.onKeyDown(keyCode, event);
                 case KeyEvent.KEYCODE_DPAD_UP:
                 case KeyEvent.KEYCODE_DPAD_DOWN:
+                    // 按住不放要能连走。遥控器不发连发、抬起又几乎是瞬时到的，
+                    // 所以这里只看两次按下的间隔：连着按就当还按着，自己往前推。
+                    // 光标不在分组栏/频道列表（在设置齿轮、麦克风、搜索框上）时交给系统走，
+                    // 否则齿轮刚拿到焦点就被我们拽回列表，看着就是「闪一下就跳走」
+                    if (!typing && focusInNavZone()) {
+                        int dir = keyCode == KeyEvent.KEYCODE_DPAD_UP ? -1 : 1;
+                        long now = android.os.SystemClock.uptimeMillis();
+                        boolean holding = navLastDownAt > 0 && now - navLastDownAt < NAV_TAP_GAP;
+                        navLastDownAt = now;
+                        navStep = dir;
+                        doSidebarStep(dir);
+                        ui.removeCallbacks(navStop);
+                        if (holding) {
+                            ui.removeCallbacks(navRepeat);
+                            ui.postDelayed(navRepeat, NAV_FILL_DELAY);
+                        }
+                        return true;
+                    }
+                    return super.onKeyDown(keyCode, event);
                 case KeyEvent.KEYCODE_DPAD_CENTER:
                 case KeyEvent.KEYCODE_ENTER:
                     return super.onKeyDown(keyCode, event);
@@ -3972,6 +7424,19 @@ public class MainActivity extends AppCompatActivity implements MenuOverlay.Host 
                     showSidebar();
                     return true;
                 }
+                // 侧栏开着时长按确认键 = 收藏 / 取消收藏焦点上的那个台
+                if (event.getRepeatCount() >= 1
+                        || (event.getFlags() & KeyEvent.FLAG_LONG_PRESS) != 0) {
+                    View f = getCurrentFocus();
+                    androidx.recyclerview.widget.RecyclerView.ViewHolder vh =
+                            f == null ? null : listView.findContainingViewHolder(f);
+                    int p = vh == null ? -1 : vh.getAdapterPosition();
+                    List<Channel> data = adapter == null ? null : adapter.getData();
+                    if (data != null && p >= 0 && p < data.size()) {
+                        toggleFav(data.get(p).name);
+                    }
+                    return true;
+                }
                 return super.onKeyDown(keyCode, event);
             case KeyEvent.KEYCODE_MEDIA_REWIND:
             case KeyEvent.KEYCODE_MEDIA_STEP_BACKWARD:
@@ -4027,9 +7492,29 @@ public class MainActivity extends AppCompatActivity implements MenuOverlay.Host 
                     hideSidebar();
                     return true;
                 }
-                // 频道菜单关着时，返回键先弹「设置 / 退出」两选题，
-                // 选「设置」才进右边的设置面板（照 主流播放器 的样子）
-                showExitMenu();
+                // 频道菜单关着时：2 秒内连按 3 次返回 → 直接退出 App；
+                // 单击则等 700ms 再弹「设置 / 退出」两选题。
+                // 连按期间故意不弹框，不然对话框会把后续按键抢走，第三下根本到不了这里
+                if (event.getRepeatCount() == 0) {
+                    long now = android.os.SystemClock.uptimeMillis();
+                    if (now - backBurstAt > 2000) {
+                        backBurst = 0;
+                    }
+                    backBurstAt = now;
+                    backBurst++;
+                    ui.removeCallbacks(exitMenuDelay);
+                    if (backBurst >= 3) {
+                        android.util.Log.i("PLAY", "连按返回 3 次，退出 App");
+                        backBurst = 0;
+                        hideHint();
+                        finish();
+                        return true;
+                    }
+                    if (backBurst == 2) {
+                        showHint("再按 1 次返回退出");
+                    }
+                    ui.postDelayed(exitMenuDelay, 700);
+                }
                 return true;
             default:
                 break;
@@ -4093,7 +7578,19 @@ public class MainActivity extends AppCompatActivity implements MenuOverlay.Host 
             player.release();
             player = null;
         }
+        releaseIjk();
+        stopWeb();
+        if (webView != null) {
+            try {
+                webView.destroy();
+            } catch (Throwable ignored) {
+            }
+            webView = null;
+        }
         ui.removeCallbacksAndMessages(null);
+        if (INSTANCE == this) {
+            INSTANCE = null;
+        }
         super.onDestroy();
     }
 }

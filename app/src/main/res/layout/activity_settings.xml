@@ -46,9 +46,19 @@
             android:text="备用源 2" />
 
         <TextView
+            android:id="@+id/srcsValue"
+            style="@style/SettingsItem"
+            android:text="订阅列表（多源合并）" />
+
+        <TextView
             android:id="@+id/btnPreset"
             style="@style/SettingsItem"
             android:text="选择预设源 / 自动探测路由器地址" />
+
+        <TextView
+            android:id="@+id/btnQr"
+            style="@style/SettingsItem"
+            android:text="手机扫码改源（二维码推送）" />
 
         <TextView
             android:id="@+id/epgValue"
@@ -59,6 +69,34 @@
             android:id="@+id/epgBakValue"
             style="@style/SettingsItem"
             android:text="备用 EPG" />
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="26dp"
+            android:text="官网直播页"
+            android:textColor="@color/dim"
+            android:textSize="14sp" />
+
+        <TextView
+            android:id="@+id/webmapUrlValue"
+            style="@style/SettingsItem"
+            android:text="官网页映射表地址" />
+
+        <TextView
+            android:id="@+id/btnWebmapSync"
+            style="@style/SettingsItem"
+            android:text="立即更新官网页映射表" />
+
+        <TextView
+            android:id="@+id/btnWebmapEdit"
+            style="@style/SettingsItem"
+            android:text="直接编辑映射表内容" />
+
+        <TextView
+            android:id="@+id/btnWebSlotMem"
+            style="@style/SettingsItem"
+            android:text="记住能播的官网页套" />
 
         <TextView
             android:layout_width="wrap_content"
@@ -95,6 +133,11 @@
             android:id="@+id/lastError"
             style="@style/SettingsItem"
             android:text="最近一次播放错误" />
+
+        <TextView
+            android:id="@+id/btnUpdate"
+            style="@style/SettingsItem"
+            android:text="检测升级" />
 
         <TextView
             android:id="@+id/btnClose"

@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 当前所在的一级项 / 左列当前生效项：没焦点时也要一眼看出来，所以给足蓝色
+     焦点态：亮蓝渐变白字；非焦点态：30% 蓝底 + 亮蓝描边 -->
+<selector xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:state_focused="true">
+        <shape>
+            <corners android:radius="10dp" />
+            <gradient
+                android:angle="0"
+                android:startColor="#3B82F6"
+                android:endColor="#2A6EE0"
+                android:type="linear" />
+        </shape>
+    </item>
+    <item>
+        <shape>
+            <corners android:radius="10dp" />
+            <solid android:color="#4D2F6FFF" />
+            <stroke android:width="1.5dp" android:color="#B32F6FFF" />
+        </shape>
+    </item>
+</selector>

@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+
+    <queries>
+        <package android:name="com.peasun.aispeech" />
+    </queries>
+
+    <application
+        android:allowBackup="false"
+        android:label="语音麦桥"
+        android:supportsRtl="true">
+
+        <!--
+          组件全名必须叫 com.peasun.aispeech.aimic.AIMicService，
+          因为 Cmremote 是带着 cmp=com.peasun.aispeechgl/com.peasun.aispeech.aimic.AIMicService 来的。
+          android:name 写全名，避免被 namespace 重写成 com.peasun.aispeechgl.xxx
+        -->
+        <service
+            android:name="com.peasun.aispeech.aimic.AIMicService"
+            android:exported="true"
+            android:foregroundServiceType="microphone" />
+    </application>
+</manifest>

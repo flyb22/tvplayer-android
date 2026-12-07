@@ -21,9 +21,13 @@ public class BootReceiver extends BroadcastReceiver {
             return;
         }
         try {
-            Intent i = new Intent(context, MainActivity.class);
-            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-            context.startActivity(i);
+            Intent i = new Intent(context, BootService.class);
+            // 广播是后台身份，直接起服务在 O 以上会被拒，必须走 startForegroundService
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                context.startForegroundService(i);
+            } else {
+                context.startService(i);
+            }
         } catch (Exception ignored) {
         }
     }
