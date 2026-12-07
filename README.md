@@ -364,6 +364,45 @@ app/src/main/assets/kws/  离线识别模型与词表
 tools/gen_webmap.py       官网页映射表生成 / 探测 / 推送脚本
 ```
 
+## 外网访问：先把盒子的 IPv6 打开
+
+想在外面也能用（主源、EPG、映射表都指向家里的域名），盒子得先有公网地址。很多运营商盒子出厂就把 Wi-Fi 的 IPv6 关了，表现为只有 `fe80::`，域名只有 AAAA 记录时直接 `UnknownHostException`。
+
+查一下：
+
+```bash
+adb shell cat /proc/sys/net/ipv6/conf/wlan0/disable_ipv6   # 1 = 被关了
+adb shell ip -6 addr show wlan0                            # 只有 fe80:: 就是没拿到公网地址
+```
+
+手动打开（要 root）：
+
+```bash
+adb root
+adb shell 'echo 0 > /proc/sys/net/ipv6/conf/wlan0/disable_ipv6
+echo 1 > /proc/sys/net/ipv6/conf/wlan0/accept_ra
+echo 1 > /proc/sys/net/ipv6/conf/wlan0/autoconf'
+```
+
+**问题是重启就失效**——netd 会在开机时重新关掉它。想一劳永逸，只能丢一个开机脚本进 `/system`：
+
+```bash
+adb root && adb remount
+adb push tools/box/ipv6wlan.sh /system/etc/ipv6wlan.sh
+adb push tools/box/zz-ipv6wlan.rc /system/etc/init/zz-ipv6wlan.rc
+adb shell 'chmod 755 /system/etc/ipv6wlan.sh; chmod 644 /system/etc/init/zz-ipv6wlan.rc; restorecon /system/etc/ipv6wlan.sh /system/etc/init/zz-ipv6wlan.rc'
+adb reboot
+```
+
+开机后自检：
+
+```bash
+adb shell getprop init.svc.ipv6wlan     # running
+adb shell ip -6 addr show wlan0 | grep 2409   # 有公网地址就成
+```
+
+脚本每 5 秒兜一次、持续 10 分钟，覆盖 wlan 连上和 netd 重置的时间窗，之后自己退出。想撤销就删掉这两个文件再重启。注意这会改系统分区，亏电/中断有风险，`/` 最好是已验证可写（`adb remount` 成功过）再动。
+
 ## 常见问题
 
 **换了台一直黑屏十几秒才出画面？**

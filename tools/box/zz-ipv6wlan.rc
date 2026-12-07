@@ -1,0 +1,6 @@
+service ipv6wlan /system/bin/sh /system/etc/ipv6wlan.sh
+    class late_start
+    user root
+    group root system net_raw
+    oneshot
+    seclabel u:r:su:s0
