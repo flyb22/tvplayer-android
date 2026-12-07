@@ -20,6 +20,9 @@
 - **离线语音换台**：基于 sherpa-onnx 的关键词识别，模型内置在 APK 里，不联网、不上传音频
 - **EPG**：支持 XMLTV 节目单，主备两个地址，缓存按地址分开存放
 - **播放器**：AndroidX Media3 / ExoPlayer，可选系统、原生、软解、智能四种解码方式，支持画面比例和窗口模式
+- **官网直播页直出（网页档）**：把电视台官网的直播页交给 WebView 播，流断了由官网播放器自己重连，比 m3u8 直链稳
+- **官网页映射表**：台名到官网页地址的映射可远程更新，改表不用重装 APK，支持填多个地址逐个回退
+- **检测升级**：支持 apk 直链、`version.json`、GitHub Releases 三种地址，可加国内镜像前缀
 - **其他**：台标加载、线路记忆、超时自动换源、开机自启、深色电视 UI
 
 ## 安装
@@ -57,21 +60,160 @@ RELEASE_KEY_PASSWORD=******
 
 缺少这些键时会自动回退到 debug 签名，方便直接编译调试。
 
+## 官网直播页直出（网页档）
+
+IPTV 的 m3u8 直链最怕两件事：CDN 节点换了、token 过期了，播放器只能干等或者报错。而电视台自己的官网直播页不会——流是官网的 H5 播放器在拉，掉线它自己重连，token 它自己续。所以这个 App 多给了一档：**把官网直播页塞进 WebView，让官网自己去播**。
+
+也就是左右键切线路时，排在最前面的那一档（日志里叫「官网」）并不是 m3u，而是一个网页地址。
+
+**工作方式**
+
+1. 按台名查映射表，得到这个台的官网直播页地址（央视和卫视都走央视频 `www.yangshipin.cn/tv/home?pid=…`）
+2. WebView 加载页面，注入一段脚本：把 `<video>` 拉成全屏置顶、藏掉导航和广告层、解除 `controls`、页面停在 0 秒时替用户点播放、每 2 秒把播放器状态回传一次
+3. 判定「出画面」的标准是 `currentTime > 0.3` 且 `readyState >= 2`——光有 `video` 元素不算
+4. 出画面后回传页面身份（URL、标题、页面里的台名字段），App 拿来核对是不是这个台
+5. 8 秒内页面里连 `video` 都没有，直接判死回落；页面卡住（时间轴 4 秒不动）也回落
+
+**台标核对**：官网有时会把无效频道号退回首页，画面照样在动，看着像在播其实不是那个台。所以出画面后要把页面里的台名和当前台名对一遍，不符就判「官网页台标不符」并切回 m3u 线路。页面里压根没写台名的不判，避免误杀。
+
+**时间与失败记忆**
+
+- 正常等 45 秒（页面加载 + 播放器初始化 + 拿 token 都比直链慢）
+- 某个台失败一次就记一笔，**10 分钟内**再进这个台不再等官网页面，直接用 m3u 线路，日志是「官网页这台 X 分钟前失败过，冷静期内直接走线路 N」
+- 冷却到期自动再试；官网页真出过一次画面，计数清零
+- 手动按左右键切到「官网」那一档，不受冷静期限制，照样给满 45 秒
+
+**什么机器上不能用**
+
+- **Android 7 及以下**：系统 WebView 是 Chromium 5x 的老内核，解析不了央视频那套页面，直接不建 WebView，网页档停用
+- **阉掉 WebView 的运营商盒子**：`WebView.getCurrentWebViewPackage()` 返回 null 时不启用，日志「系统没有可用 WebView，网页档这次不用」
+- 剩下的一律回落 m3u，功能不受影响，只是少一档最稳的线路
+
+## 官网页映射表 webmap.txt
+
+映射表就是「台名 → 官网直播页地址」。它不编进 APK，运行时可以随时更新，所以电视台改版、换域名、换 pid 时改表就行，不用重新装机。
+
+**格式**
+
+```
+# 注释以 # 或 // 开头
+# 台名关键字=首选地址|备选地址
+
+CCTV1综合=https://www.yangshipin.cn/tv/home?pid=600001859|https://tv.cctv.com/live/cctv1/
+湖南卫视=600002475
+吉林卫视=-
+/CCTV1[0-9]/=https://www.yangshipin.cn/tv/home?pid=600001801
+```
+
+规则：
+
+- 一行一条，`=` 左边是台名关键字，右边是「首选地址|备选地址」，只写首选也行
+- 关键字按「去掉空格、转大写、包含即命中」匹配，写短名就能覆盖「湖南卫视高清」这类变体
+- 关键字用 `/…/` 包起来就是正则，适合一批台一起处理
+- 右边写 `-` 表示**这个台不要官网页**，直接走 m3u（那些官网确实放不出来的台应该这么写，省掉每次十几秒的等待）
+- 只写 pid 或裸地址也行，程序自己拼；`#`、`//` 开头是注释
+- 从上往下匹配，**先命中的生效**，所以具体台名放在笼统规则前面
+
+**表从哪来**
+
+设置页 →「官网页映射表地址」，两种填法：
+
+| 填法 | 说明 |
+| --- | --- |
+| 留空 | 自动取主源同目录下的 `webmap.txt`，例如主源是 `http://192.168.2.1:8082/txt` 就去拉 `http://192.168.2.1:8082/webmap.txt` |
+| http 地址 | 盒子启动时自己去拉，例如 `http://192.168.2.1:8082/webmap.txt` |
+| 盒子本地路径 | `/sdcard/Android/data/com.iptv.tvplayer/files/webmap.txt`，或 `file:///…`；不需要架服务器，也不用联网 |
+| 多个地址 | 用 `\|` 隔开，按顺序试，第一个成功就用 |
+
+多地址的典型写法（内网走本地文件，外网走域名，两边都不通用上次那份）：
+
+```
+/sdcard/Android/data/com.iptv.tvplayer/files/webmap.txt|http://你的域名:8082/webmap.txt
+```
+
+三个地址全失败也不会把表弄丢，日志打一行「全部地址都没取到，沿用上次那份」，频道照常播。
+
+**怎么生成**
+
+`tools/gen_webmap.py` 是配套脚本，把央视 20 个频道 + 33 个卫视的 pid 拼成表，逐条探一遍 HTTP，再输出 `webmap.txt` 和 `report.txt`：
+
+```bash
+python gen_webmap.py                      # 只生成
+python gen_webmap.py --push               # 生成后 adb 推到盒子
+python gen_webmap.py --push --router      # 再顺手更新路由器上那份
+python gen_webmap.py --no-probe           # 跳过探测，几秒完成
+```
+
+`--push` 推到 `/sdcard/Android/data/com.iptv.tvplayer/files/webmap.txt` 并回读字节数核对；`--router` 走 SSH + pscp 写到路由器 `/www/webmap.txt`（账号读同目录 `router.cfg` 或环境变量 `ROUTER_HOST/ROUTER_USER/ROUTER_PASS`）。
+
+**注意**：央视频的 `tv/home?pid=` 是纯前端壳，**所有 pid 都返回同一份 HTML**，所以 HTTP 探测只能证明页面在，证不明确实有画面。真要验一个 pid 有没有台，只能在盒子上实播看日志：出现「官网直播页出画面」才算通，「官网页台标不符」是播错台，「没起 video」是起不来。
+
+## 检测升级
+
+设置页「操作」区里有「检测升级」，点进去可以改检查地址，三种都支持：
+
+| 填法 | 例 |
+| --- | --- |
+| apk 直链 | `http://192.168.2.1:8082/tvplayer.apk` |
+| 版本描述文件 | `http://192.168.2.1:8082/version.json`，内容 `{"versionCode":322,"versionName":"28.31","url":"…apk","changelog":"…"}` |
+| GitHub 仓库 | `https://github.com/用户名/仓库`，自动走 `api.github.com/repos/…/releases/latest` |
+
+国内直连 GitHub 慢的话加镜像前缀：
+
+```
+https://ghfast.top/https://github.com/用户名/仓库
+```
+
+检查到新版本会弹窗显示版本号和更新说明，确认后下载到 `cache/upd/` 并调起系统安装器（需要 `REQUEST_INSTALL_PACKAGES`，首次会跳一次「允许安装未知应用」）。
+
+**自己发版**：把 `build.gradle` 里的 `versionCode` 加一、`versionName` 改掉，编译出 apk，然后在仓库建一个 Release（tag 用版本号，附上 apk）——之后所有装了本 App 的盒子点「检测升级」就能拿到。
+
+## 遥控与输入
+
+运营商盒子的遥控器大多把「长按」压成几十毫秒的瞬时点击对（`repeat` 恒为 0），App 层根本收不到长按事件。所以长按连走是直接读 `evdev` 输入节点（`/dev/input/eventN`）实现的：按住不放就按固定节奏连续移动。
+
+- 侧栏频道列表：200ms 一格
+- 播放界面换台：700ms 一台
+
+需要 root 把 `/dev/input/*` 放成 0666。没有 root 的机器上长按就是普通单次点击，其他功能不受影响。
+
+**焦点**：侧栏第一个频道再按上键、分组栏第一项再按上键，焦点都会跳到右上角齿轮，不会卡住出不去；齿轮按右键到麦克风，再按下回到列表首条。
+
 ## 目录结构
 
 ```
 app/src/main/java/com/iptv/tvplayer/
-├── MainActivity.java      主界面、线路逻辑、多源合并、换台与卡片
-├── SettingsActivity.java  设置页（主源/备用源/订阅列表）
+├── MainActivity.java      主界面、线路逻辑、多源合并、换台与卡片、网页档调度
+├── SettingsActivity.java  设置页（主源/备用源/订阅列表/映射表/检测升级）
 ├── MenuOverlay.java       侧栏与设置面板
 ├── M3UParser.java         M3U / TXT 解析
+├── WebSource.java         台名 → 官网直播页地址，映射表解析与页面注入脚本
+├── UpdateChecker.java     检测升级（apk 直链 / version.json / GitHub Releases）
 ├── EpgUtil.java           XMLTV 节目单加载与缓存
 ├── HttpUtil.java          OkHttp 封装（IPv4 优先、媒体放宽证书）
 ├── OfflineAsr.java        sherpa-onnx 离线关键词识别
 ├── VoiceCommand.java      语音指令解析
 └── ...
 app/src/main/assets/kws/  离线识别模型与词表
+tools/gen_webmap.py       官网页映射表生成 / 探测 / 推送脚本
 ```
+
+## 常见问题
+
+**换了台一直黑屏十几秒才出画面？**
+那是这一档在等官网直播页。确认这台在映射表里是不是应该写 `-`：官网确实放不出来的台（部分后期上线的卫视 pid）留着只会白等，写 `-` 直接走 m3u 就快了。
+
+**官网那档显示「台标不符」？**
+央视频对无效 pid 会退回首页，画面还在动但播的不是这个台。表里把这个 pid 改掉，或者写 `-`。
+
+**设置页改了映射表地址，为什么重启后又变回去了？**
+地址存在 `webmap` / `webmapUrl` 两个偏好里，如果同时用 adb 传过 `--es webmap`，会被启动时的自动刷新覆盖。调试时想固定用自己那份，把 `webmapUrl` 指向一个本地路径即可。
+
+**映射表放哪儿？**
+不一定要服务器。盒子自己能读的位置就行：`/sdcard/Android/data/com.iptv.tvplayer/files/`（这个目录 App 可读写，`/sdcard/Download/` 在 Android 11 上是写不进去的）。
+
+**外网能用吗？**
+m3u 主源、EPG、映射表都走 http，盒子在外网只要有 IPv6 或域名可达就能用；运营商盒子默认可能把 Wi-Fi 的 IPv6 关了（`/proc/sys/net/ipv6/conf/wlan0/disable_ipv6=1`），这种情况需要 root 打开。
 
 ## 隐私
 
