@@ -10,7 +10,7 @@ if not exist "%GIT%" (
 )
 pushd "%REPO%"
 set "MSG=%~1"
-if "%MSG%"=="" set "MSG=update %date% %time%"
+if "%MSG%"=="" set "MSG=update %date% %time:~0,5%"
 "%GIT%" add -A
 "%GIT%" diff --cached --quiet
 if errorlevel 1 (
