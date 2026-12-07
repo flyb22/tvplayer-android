@@ -9,11 +9,12 @@ if not exist "%GIT%" (
   exit /b 1
 )
 pushd "%REPO%"
-if "%~1"=="" (set "MSG=update %date% %time%") else (set "MSG=%~1")
-for /f %%i in ('""%GIT%" status --porcelain"') do set CHANGED=1
-if defined CHANGED (
+set "MSG=%~1"
+if "%MSG%"=="" set "MSG=update %date% %time%"
+"%GIT%" add -A
+"%GIT%" diff --cached --quiet
+if errorlevel 1 (
   echo === commit: %MSG% ===
-  "%GIT%" add -A
   "%GIT%" commit -m "%MSG%"
 ) else (
   echo === no local change, skip commit ===
@@ -21,7 +22,9 @@ if defined CHANGED (
 echo === push origin main ===
 "%GIT%" push origin main
 echo.
-"%GIT%" log --oneline -2
+"%GIT%" log --oneline -3
 "%GIT%" status -sb
 popd
+echo.
+echo Done.
 pause
