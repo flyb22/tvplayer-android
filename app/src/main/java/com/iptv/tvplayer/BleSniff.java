@@ -23,7 +23,7 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * 蓝牙语音抓包（被动监听版）。
+ * 蓝牙语音被动监听。
  * <p>
  * 上一版是「主动写 fd11 命令让遥控器开始录音」，结果一个包都没收到，
  * 说明触发方式错了。这一版完全不写业务命令，只做一件事：
