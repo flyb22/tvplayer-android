@@ -1,0 +1,35 @@
+# Gradle
+.gradle/
+build/
+!gradle/wrapper/gradle-wrapper.jar
+
+# Android Studio / IDEA
+.idea/
+*.iml
+captures/
+.externalNativeBuild/
+.cxx/
+
+# 本机配置与签名材料，绝对不要提交
+local.properties
+*.jks
+*.keystore
+keystore/
+签名/
+
+# 系统文件
+.DS_Store
+Thumbs.db
+
+# 日志与临时产物
+*.log
+*.apk
+*.aab
+# 央视频源刷新工具的运行时产物
+tools/ysp-refresh/router.cfg
+tools/ysp-refresh/chrome-prof/
+tools/ysp-refresh/*.err
+
+# 语音助手构建中间产物
+voice-assistant/build-*
+voice-assistant/build-app.jar

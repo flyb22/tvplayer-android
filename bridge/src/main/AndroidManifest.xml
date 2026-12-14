@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- Android 11 起，看不到别的包就 start 不了它的服务，必须先声明可见 -->
+    <queries>
+        <package android:name="com.iptv.tvplayer" />
+    </queries>
+
+    <application
+        android:allowBackup="false"
+        android:label="语音桥"
+        android:supportsRtl="true">
+
+        <!-- 夏杰语音认的是 com.rajarcen.tvapp 这个包名，识别完把结果 startService 到这里。
+             本包只做一件事：接住，把内容原样转给电视直播主 App。 -->
+        <service
+            android:name=".BridgeService"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="com.peasun.aispeech.ACTION_VOICE_SERVICE" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="com.rajarcen.tvapp.ACTION_VOICE_SERVICE" />
+            </intent-filter>
+        </service>
+    </application>
+</manifest>
